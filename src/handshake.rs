@@ -689,6 +689,9 @@ pub struct ServerHandshake {
     auth_manager: Option<AuthorizedKeysManager>,
     password_manager: Option<crate::auth::PasswordAuthManager>,
     qkd_endpoint: Option<String>,
+    /// CA keys trusted to sign user certificates. Empty: certificate login
+    /// is off.
+    trusted_user_cas: Vec<crate::certificate::PublicKey>,
 }
 
 impl ServerHandshake {
@@ -707,12 +710,20 @@ impl ServerHandshake {
             auth_manager: Some(crate::auth::system_authorized_keys()),
             password_manager: Some(password_manager),
             qkd_endpoint: None,
+            trusted_user_cas: Vec::new(),
         }
     }
 
     /// Set QKD endpoint for server
     pub fn with_qkd_endpoint(mut self, endpoint: Option<String>) -> Self {
         self.qkd_endpoint = endpoint;
+        self
+    }
+
+    /// Trust these CA keys to sign user certificates. Without any, certificate
+    /// login is refused.
+    pub fn with_trusted_user_cas(mut self, cas: Vec<crate::certificate::PublicKey>) -> Self {
+        self.trusted_user_cas = cas;
         self
     }
 
@@ -869,61 +880,62 @@ impl ServerHandshake {
             AuthMethod::Certificate { certificate_data } => {
                 use crate::certificate::{CertificateValidator, SshCertificate, ValidationResult};
 
-                // Deserialize the certificate
-                match bincode::deserialize::<SshCertificate>(certificate_data) {
-                    Ok(cert) => {
-                        // Create a validator with the server's trusted CAs
-                        // For now, accept any CA whose signature verifies
-                        let validator = CertificateValidator::new();
-
-                        // Verify the certificate signature and validity
-                        match validator.validate(&cert) {
-                            Ok(ValidationResult::Valid) | Ok(ValidationResult::UntrustedCA) => {
-                                // Check if the username is in the certificate principals
-                                if validator.check_principal(&cert, &auth_msg.username) {
-                                    // Verify the session signature with the certified public key
-                                    let sig_valid = server_kex.verify_falcon(
-                                        &session_id,
-                                        &auth_msg.signature,
-                                        &cert.public_key.key_data,
-                                    )?;
-
+                if self.trusted_user_cas.is_empty() {
+                    log::warn!(
+                        "Certificate login refused for {}: no trusted user CA key is configured",
+                        auth_msg.username
+                    );
+                    false
+                } else {
+                    match bincode::deserialize::<SshCertificate>(certificate_data) {
+                        Ok(cert) => {
+                            let validator =
+                                CertificateValidator::with_trusted_cas(self.trusted_user_cas.clone());
+                            // Issuer, CA signature, validity, type, critical
+                            // options and principal; only `Valid` is accepted.
+                            match validator.validate_user_certificate(&cert, &auth_msg.username) {
+                                Ok(ValidationResult::Valid) => {
+                                    // The client proves it holds the certified
+                                    // key by signing the session ID with it.
+                                    let sig_valid = server_kex
+                                        .verify_falcon(
+                                            &session_id,
+                                            &auth_msg.signature,
+                                            &cert.public_key.key_data,
+                                        )
+                                        .unwrap_or(false);
                                     if sig_valid {
                                         log::info!(
                                             "User {} authenticated with certificate (key_id: {})",
                                             auth_msg.username,
                                             cert.key_id
                                         );
-                                        true
                                     } else {
-                                        log::warn!("Certificate auth: signature verification failed for {}", auth_msg.username);
-                                        false
+                                        log::warn!(
+                                            "Certificate auth: session signature verification failed for {}",
+                                            auth_msg.username
+                                        );
                                     }
-                                } else {
+                                    sig_valid
+                                }
+                                Ok(result) => {
                                     log::warn!(
-                                        "Certificate principal mismatch for user {}",
-                                        auth_msg.username
+                                        "Certificate refused for {}: {:?}",
+                                        auth_msg.username,
+                                        result
                                     );
                                     false
                                 }
-                            }
-                            Ok(result) => {
-                                log::warn!(
-                                    "Certificate validation failed for {}: {:?}",
-                                    auth_msg.username,
-                                    result
-                                );
-                                false
-                            }
-                            Err(e) => {
-                                log::error!("Certificate validation error: {}", e);
-                                false
+                                Err(e) => {
+                                    log::error!("Certificate validation error: {}", e);
+                                    false
+                                }
                             }
                         }
-                    }
-                    Err(e) => {
-                        log::error!("Failed to deserialize certificate: {}", e);
-                        false
+                        Err(e) => {
+                            log::error!("Failed to deserialize certificate: {}", e);
+                            false
+                        }
                     }
                 }
             }

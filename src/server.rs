@@ -34,6 +34,9 @@ pub struct QsshServerConfig {
     pub qkd_ca_path: Option<String>,
     /// Structured audit logger (hash-chained JSONL)
     pub audit: AuditLogger,
+    /// CA keys trusted to sign user certificates. Empty (the default):
+    /// certificate login is refused.
+    pub trusted_user_ca_keys: Vec<crate::certificate::PublicKey>,
 }
 
 impl QsshServerConfig {
@@ -54,6 +57,7 @@ impl QsshServerConfig {
             qkd_key_path: None,
             qkd_ca_path: None,
             audit: AuditLogger::new(std::path::PathBuf::from(audit_path)),
+            trusted_user_ca_keys: Vec::new(),
         })
     }
 
@@ -220,7 +224,8 @@ async fn handle_connection(
     // For now, recreate the host key since PqKeyExchange doesn't implement Clone
     let host_key = PqKeyExchange::new()?;
     let handshake = ServerHandshake::new(stream, host_key)
-        .with_qkd_endpoint(config.qkd_endpoint.clone());
+        .with_qkd_endpoint(config.qkd_endpoint.clone())
+        .with_trusted_user_cas(config.trusted_user_ca_keys.clone());
     let (transport, username) = match handshake.perform().await {
         Ok(result) => {
             audit.log("auth", Some(&result.1), Some(remote_addr), Some("handshake success"), true).await;

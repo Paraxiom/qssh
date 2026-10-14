@@ -46,7 +46,13 @@ struct Args {
     /// Authorized keys file
     #[clap(long, default_value = "/etc/qssh/authorized_keys")]
     authorized_keys: PathBuf,
-    
+
+    /// CA public keys trusted to sign user certificates, one per line
+    /// (`qssh-falcon512 <base64>` or `qssh-sphincs+ <base64>`). Without this
+    /// option, certificate login is refused.
+    #[clap(long)]
+    trusted_user_ca_keys: Option<PathBuf>,
+
     /// Maximum concurrent connections
     #[clap(long, default_value = "100")]
     max_connections: usize,
@@ -206,6 +212,25 @@ async fn async_main(args: Args) {
         }
     } else {
         log::warn!("No authorized_keys file found at {:?}", args.authorized_keys);
+    }
+
+    // Certificate login: only CAs the administrator lists are trusted.
+    match &args.trusted_user_ca_keys {
+        Some(path) => match qssh::certificate::load_trusted_ca_keys(path) {
+            Ok(keys) if keys.is_empty() => {
+                eprintln!("No CA key found in {:?}; remove --trusted-user-ca-keys to disable certificate login", path);
+                process::exit(1);
+            }
+            Ok(keys) => {
+                log::info!("Certificate login: {} trusted user CA key(s) from {:?}", keys.len(), path);
+                config.trusted_user_ca_keys = keys;
+            }
+            Err(e) => {
+                eprintln!("Failed to load trusted user CA keys: {}", e);
+                process::exit(1);
+            }
+        },
+        None => log::info!("Certificate login disabled (no --trusted-user-ca-keys)"),
     }
 
     // Load or generate host key
