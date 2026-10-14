@@ -149,6 +149,13 @@ impl ConfigParser {
                 "kexalgorithm" => {
                     current_config.kex_algorithm = match value.to_lowercase().as_str() {
                         "falcon-signed" | "falcon-signed-shares" | "falconsignedshares" => {
+                            // Kept so the refusal is explicit: the handshake
+                            // refuses this exchange (no confidentiality).
+                            log::warn!(
+                                "KexAlgorithm '{}' has no confidentiality and is refused since 0.6.0; \
+                                 connections using it will fail. Remove the line to use ML-KEM-1024.",
+                                value
+                            );
                             Some(KexAlgorithm::FalconSignedShares)
                         }
                         "mlkem768" | "ml-kem-768" | "mlkem-768" => {

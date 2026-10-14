@@ -201,15 +201,24 @@ impl<'a> ClientHandshake<'a> {
         thread_rng().fill_bytes(&mut client_random);
         log::debug!("Generated client random");
 
-        // Build list of supported KEX algorithms
-        let mut kex_algorithms = vec![self.config.kex_algorithm];
-        // Add fallbacks if not already the primary
-        if self.config.kex_algorithm != KexAlgorithm::FalconSignedShares {
-            kex_algorithms.push(KexAlgorithm::FalconSignedShares);
+        // FalconSignedShares derives the session key from values sent in
+        // cleartext: it is never offered, and configuring it is an error.
+        if self.config.kex_algorithm == KexAlgorithm::FalconSignedShares {
+            return Err(QsshError::Config(
+                "KexAlgorithm falcon-signed-shares is refused: it derives the session key \
+                 from values sent in cleartext (no confidentiality, GHSA-66xq-97p6-gr6h). \
+                 Use mlkem1024 (the default) or mlkem768."
+                    .into(),
+            ));
         }
+
+        // Build list of supported KEX algorithms: the configured one, then
+        // ML-KEM-768 as the only fallback.
+        let mut kex_algorithms = vec![self.config.kex_algorithm];
         if self.config.kex_algorithm != KexAlgorithm::MlKem768 {
             kex_algorithms.push(KexAlgorithm::MlKem768);
         }
+        let offered_kex = kex_algorithms.clone();
 
         // Send client hello
         log::debug!(
@@ -237,6 +246,12 @@ impl<'a> ClientHandshake<'a> {
                 log::debug!("Received ServerHello with KEX: {:?}", msg.selected_kex);
                 msg
             }
+            Message::Disconnect(d) => {
+                return Err(QsshError::Protocol(format!(
+                    "Server refused the handshake: {}",
+                    d.description
+                )))
+            }
             _ => return Err(QsshError::Protocol("Expected ServerHello".into())),
         };
 
@@ -244,12 +259,21 @@ impl<'a> ClientHandshake<'a> {
         if server_hello.version != PROTOCOL_VERSION {
             return Err(QsshError::Protocol("Version mismatch".into()));
         }
+        if server_hello.selected_kex == KexAlgorithm::FalconSignedShares
+            || !offered_kex.contains(&server_hello.selected_kex)
+        {
+            return Err(QsshError::Protocol(format!(
+                "Server selected key exchange {:?}, which this client did not offer",
+                server_hello.selected_kex
+            )));
+        }
 
         // Perform key exchange based on selected algorithm
         let (shared_secret, key_exchange_msg, pq_kex) = match server_hello.selected_kex {
             KexAlgorithm::FalconSignedShares => {
-                self.perform_falcon_kex(&server_hello, &client_random)
-                    .await?
+                return Err(QsshError::Protocol(
+                    "FalconSignedShares is refused (no confidentiality)".into(),
+                ))
             }
             KexAlgorithm::MlKem768 => {
                 self.perform_mlkem768_kex(&server_hello, &client_random)
@@ -517,47 +541,6 @@ impl<'a> ClientHandshake<'a> {
         hasher.finalize().to_vec()
     }
 
-    /// Perform Falcon-signed shares key exchange (original QSSH method)
-    async fn perform_falcon_kex(
-        &self,
-        server_hello: &ServerHelloMessage,
-        client_random: &[u8; 32],
-    ) -> Result<(Vec<u8>, KeyExchangeMessage, PqKeyExchange)> {
-        log::debug!("Performing Falcon-signed shares KEX");
-
-        let pq_kex = PqKeyExchange::new()?;
-
-        // Create our key share
-        let (our_share, our_signature) = pq_kex.create_key_share()?;
-
-        // Process server's key share
-        let server_share = pq_kex.process_key_share(
-            &server_hello.falcon_public_key,
-            &server_hello.key_share,
-            &server_hello.key_share_signature,
-        )?;
-
-        // Compute shared secret
-        let shared_secret = pq_kex.compute_shared_secret(
-            &our_share,
-            &server_share,
-            client_random,
-            &server_hello.random,
-        );
-
-        let key_exchange = KeyExchangeMessage {
-            falcon_public_key: pq_kex.falcon_pk.clone(),
-            key_share: our_share,
-            key_share_signature: our_signature,
-            sphincs_public_key: pq_kex.sphincs_pk.clone(),
-            mlkem_ciphertext: None,
-            x25519_public_key: None,
-            qkd_proof: None,
-        };
-
-        Ok((shared_secret, key_exchange, pq_kex))
-    }
-
     /// Perform ML-KEM-768 key exchange
     async fn perform_mlkem768_kex(
         &self,
@@ -735,13 +718,36 @@ impl ServerHandshake {
             _ => return Err(QsshError::Protocol("Expected ClientHello".into())),
         };
 
+        if client_hello.version != PROTOCOL_VERSION {
+            let reason = format!(
+                "protocol {}.{} is not supported; this server speaks {}.{}",
+                client_hello.version.0,
+                client_hello.version.1,
+                PROTOCOL_VERSION.0,
+                PROTOCOL_VERSION.1
+            );
+            self.refuse_raw(crate::transport::protocol::disconnect_reasons::PROTOCOL_ERROR, &reason)
+                .await;
+            return Err(QsshError::Protocol(reason));
+        }
+
         log::debug!(
             "Client supports KEX algorithms: {:?}",
             client_hello.kex_algorithms
         );
 
         // Select KEX algorithm (prefer client's first choice if we support it)
-        let selected_kex = self.select_kex_algorithm(&client_hello.kex_algorithms)?;
+        let selected_kex = match Self::select_kex_algorithm(&client_hello.kex_algorithms) {
+            Ok(kex) => kex,
+            Err(e) => {
+                self.refuse_raw(
+                    crate::transport::protocol::disconnect_reasons::KEY_EXCHANGE_FAILED,
+                    &e.to_string(),
+                )
+                .await;
+                return Err(e);
+            }
+        };
         log::info!("Selected KEX algorithm: {:?}", selected_kex);
 
         // Generate server random
@@ -769,7 +775,6 @@ impl ServerHandshake {
             &key_exchange,
             &client_hello.random,
             &server_random,
-            &server_kex,
             kex_state,
         )?;
 
@@ -1006,26 +1011,41 @@ impl ServerHandshake {
         hasher.finalize().to_vec()
     }
 
-    /// Select a KEX algorithm from client's preferences
-    fn select_kex_algorithm(&self, client_prefs: &[KexAlgorithm]) -> Result<KexAlgorithm> {
-        // Server's preference order (we prefer newer ML-KEM over legacy Falcon-signed)
-        let server_prefs = [
+    /// Tell the client why the handshake stops (best effort, unencrypted:
+    /// nothing has been negotiated yet).
+    async fn refuse_raw(&mut self, reason_code: u32, description: &str) {
+        let msg = Message::Disconnect(crate::transport::protocol::DisconnectMessage {
+            reason_code,
+            description: description.to_string(),
+        });
+        let _ = self.send_raw(&msg).await;
+    }
+
+    /// Select a KEX algorithm from the client's preferences.
+    ///
+    /// Only confidential exchanges are supported. There is no fallback: if the
+    /// client offers nothing we support, the handshake stops.
+    /// `FalconSignedShares` is never selected.
+    fn select_kex_algorithm(client_prefs: &[KexAlgorithm]) -> Result<KexAlgorithm> {
+        let server_supports = [
             #[cfg(feature = "hybrid-kex")]
             KexAlgorithm::HybridX25519MlKem768,
             KexAlgorithm::MlKem1024,
             KexAlgorithm::MlKem768,
-            KexAlgorithm::FalconSignedShares,
         ];
 
-        // Find first client preference that server also supports
-        for client_choice in client_prefs {
-            if server_prefs.contains(client_choice) {
-                return Ok(*client_choice);
-            }
-        }
-
-        // Fallback to FalconSignedShares for backward compatibility
-        Ok(KexAlgorithm::FalconSignedShares)
+        // First client preference that the server also supports
+        client_prefs
+            .iter()
+            .find(|choice| server_supports.contains(choice))
+            .copied()
+            .ok_or_else(|| {
+                QsshError::Protocol(format!(
+                    "no common key exchange algorithm (client offered {:?}; \
+                     FalconSignedShares is refused, it has no confidentiality)",
+                    client_prefs
+                ))
+            })
     }
 
     /// Build server hello message with KEX-specific data
@@ -1036,26 +1056,10 @@ impl ServerHandshake {
         server_pq_kex: &PqKeyExchange,
     ) -> Result<(ServerHelloMessage, ServerKexState)> {
         match selected_kex {
-            KexAlgorithm::FalconSignedShares => {
-                let (server_share, server_signature) = server_pq_kex.create_key_share()?;
-
-                let hello = ServerHelloMessage {
-                    version: PROTOCOL_VERSION,
-                    random: server_random,
-                    selected_kex: KexAlgorithm::FalconSignedShares,
-                    selected_sig: PqAlgorithm::SphincsPlus,
-                    selected_cipher: "aes256-gcm".to_string(),
-                    falcon_public_key: server_pq_kex.falcon_pk.clone(),
-                    key_share: server_share.clone(),
-                    key_share_signature: server_signature,
-                    mlkem_encapsulation_key: None,
-                    x25519_public_key: None,
-                    qkd_endpoint: self.qkd_endpoint.clone(),
-                    extensions: vec![],
-                };
-
-                Ok((hello, ServerKexState::FalconShares { server_share }))
-            }
+            // Never selected (see select_kex_algorithm); refused if reached.
+            KexAlgorithm::FalconSignedShares => Err(QsshError::Protocol(
+                "FalconSignedShares is refused (no confidentiality)".into(),
+            )),
             KexAlgorithm::MlKem768 => {
                 let mlkem_keypair = MlKem768KeyPair::generate()?;
 
@@ -1144,26 +1148,9 @@ impl ServerHandshake {
         key_exchange: &KeyExchangeMessage,
         client_random: &[u8; 32],
         server_random: &[u8; 32],
-        server_pq_kex: &PqKeyExchange,
         kex_state: ServerKexState,
     ) -> Result<Vec<u8>> {
         match (selected_kex, kex_state) {
-            (KexAlgorithm::FalconSignedShares, ServerKexState::FalconShares { server_share }) => {
-                // Process client's key share
-                let client_share = server_pq_kex.process_key_share(
-                    &key_exchange.falcon_public_key,
-                    &key_exchange.key_share,
-                    &key_exchange.key_share_signature,
-                )?;
-
-                // Compute shared secret
-                Ok(server_pq_kex.compute_shared_secret(
-                    &server_share,
-                    &client_share,
-                    client_random,
-                    server_random,
-                ))
-            }
             (KexAlgorithm::MlKem768, ServerKexState::MlKem768 { keypair }) => {
                 let ciphertext = key_exchange.mlkem_ciphertext.as_ref().ok_or_else(|| {
                     QsshError::Protocol("Client did not provide ML-KEM ciphertext".into())
@@ -1212,9 +1199,6 @@ impl ServerHandshake {
 
 /// Server-side KEX state during handshake
 enum ServerKexState {
-    FalconShares {
-        server_share: Vec<u8>,
-    },
     MlKem768 {
         keypair: MlKem768KeyPair,
     },
