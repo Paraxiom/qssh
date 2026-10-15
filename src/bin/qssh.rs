@@ -1,7 +1,7 @@
 //! QSSH Client - Quantum-secure SSH replacement
 
 use clap::Parser;
-use qssh::{QsshConfig, PqAlgorithm, QsshClient, ReconnectConfig, security_tiers::SecurityTier};
+use qssh::{QsshConfig, PqAlgorithm, QsshClient, ReconnectConfig, HostKeyChecking, security_tiers::SecurityTier};
 use qssh::config::ConfigParser;
 use qssh::port_forward::PortForwardManager;
 use qssh::multiplex::{ControlMaster, ControlClient};
@@ -108,6 +108,16 @@ struct Args {
     /// ProxyJump through intermediate host (e.g., user@jumphost or user@jump1,jump2)
     #[clap(short = 'J', long = "proxy-jump")]
     jump: Option<String>,
+
+    /// What to do when the server's host key is not in known_hosts yet:
+    /// `yes` refuses, `ask` asks on the terminal (the default), `accept-new`
+    /// pins it. A host key that differs from the pinned one is always refused.
+    #[clap(long = "strict-host-key-checking", value_name = "yes|ask|accept-new")]
+    strict_host_key_checking: Option<String>,
+
+    /// known_hosts file (default: ~/.qssh/known_hosts)
+    #[clap(long = "known-hosts", value_name = "PATH")]
+    known_hosts: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -208,6 +218,16 @@ async fn main() {
     // Determine transport type
     let quantum_native = !args.classical;
 
+    // Host key policy: command line, then config file, then ask.
+    let strict_host_key_checking = match args.strict_host_key_checking.as_deref() {
+        Some(value) => HostKeyChecking::parse(value).unwrap_or_else(|| {
+            eprintln!("Error: --strict-host-key-checking takes yes, ask or accept-new");
+            process::exit(1);
+        }),
+        None => host_config.strict_host_key_checking.unwrap_or(HostKeyChecking::Ask),
+    };
+    let known_hosts_file = args.known_hosts.clone().or(host_config.user_known_hosts_file.clone());
+
     // Create configuration
     let config = QsshConfig {
         server: host.clone(),
@@ -224,6 +244,8 @@ async fn main() {
         key_rotation_interval: 3600, // 1 hour
         security_tier: SecurityTier::default(),
         quantum_native,
+        strict_host_key_checking,
+        known_hosts_file,
     };
     
     info!("Connecting to {} as {}...", host, username);

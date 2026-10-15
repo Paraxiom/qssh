@@ -154,6 +154,9 @@ where
 fn config(kex: KexAlgorithm) -> QsshConfig {
     QsshConfig {
         kex_algorithm: kex,
+        // Never reached by these tests (the client refuses earlier); set so
+        // that nothing under the real $HOME is ever touched.
+        known_hosts_file: Some(std::env::temp_dir().join("qssh-kex-downgrade-known_hosts")),
         ..QsshConfig::default()
     }
 }
@@ -162,17 +165,14 @@ fn config(kex: KexAlgorithm) -> QsshConfig {
 /// run that exchange would carry on.
 fn server_hello_selecting(kex: KexAlgorithm) -> Message {
     let server = PqKeyExchange::new().unwrap();
-    let (share, share_sig) = server.create_key_share().unwrap();
     let ek = qssh::crypto::MlKem1024KeyPair::generate().unwrap().encapsulation_key().to_vec();
     Message::ServerHello(ServerHelloMessage {
         version: PROTOCOL_VERSION,
         random: [9u8; 32],
         selected_kex: kex,
-        selected_sig: PqAlgorithm::SphincsPlus,
         selected_cipher: "aes256-gcm".to_string(),
-        falcon_public_key: server.falcon_pk.clone(),
-        key_share: share,
-        key_share_signature: share_sig,
+        host_key_algorithm: PqAlgorithm::Falcon512,
+        host_public_key: server.falcon_pk.clone(),
         mlkem_encapsulation_key: Some(ek),
         x25519_public_key: None,
         qkd_endpoint: None,

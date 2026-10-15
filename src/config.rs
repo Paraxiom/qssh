@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use crate::{Result, QsshError, QsshConfig, PortForward, PqAlgorithm, KexAlgorithm, security_tiers::SecurityTier};
+use crate::{Result, QsshError, QsshConfig, PortForward, PqAlgorithm, KexAlgorithm, HostKeyChecking, security_tiers::SecurityTier};
 
 /// Host configuration from config file
 #[derive(Debug, Clone)]
@@ -29,6 +29,11 @@ pub struct HostConfig {
     pub compression: bool,
     pub server_alive_interval: Option<u64>,
     pub server_alive_count_max: Option<u32>,
+    /// `StrictHostKeyChecking yes|ask|accept-new` (changed keys are always
+    /// refused)
+    pub strict_host_key_checking: Option<HostKeyChecking>,
+    /// `UserKnownHostsFile <path>`
+    pub user_known_hosts_file: Option<PathBuf>,
 }
 
 
@@ -96,9 +101,15 @@ impl ConfigParser {
 
             match key.as_str() {
                 "host" => {
-                    // Save previous host config
-                    if let Some(host) = current_host.take() {
-                        parser.hosts.insert(host, current_config.clone());
+                    // Save the section that ends here. Settings outside any
+                    // `Host` block (or under `Host *`) are the global
+                    // defaults; they used to be dropped when a `Host` block
+                    // followed them.
+                    match current_host.take() {
+                        Some(host) => {
+                            parser.hosts.insert(host, current_config.clone());
+                        }
+                        None => parser.default_config = current_config.clone(),
                     }
 
                     // Start new host section
@@ -106,9 +117,9 @@ impl ConfigParser {
                         current_host = Some(value.to_string());
                         current_config = HostConfig::default();
                     } else {
-                        // Global defaults
+                        // Global defaults: keep accumulating them
                         current_host = None;
-                        current_config = HostConfig::default();
+                        current_config = parser.default_config.clone();
                     }
                 }
                 "hostname" => {
@@ -215,6 +226,25 @@ impl ConfigParser {
                 "serveralivecountmax" => {
                     current_config.server_alive_count_max = value.parse().ok();
                 }
+                "stricthostkeychecking" => {
+                    current_config.strict_host_key_checking = HostKeyChecking::parse(value);
+                    match current_config.strict_host_key_checking {
+                        None => log::warn!(
+                            "Unknown StrictHostKeyChecking value '{}' (yes, ask, accept-new); using the default",
+                            value
+                        ),
+                        Some(_) if value.eq_ignore_ascii_case("no") || value.eq_ignore_ascii_case("off") => {
+                            log::warn!(
+                                "StrictHostKeyChecking {} is read as accept-new: changed host keys are always refused",
+                                value
+                            )
+                        }
+                        Some(_) => {}
+                    }
+                }
+                "userknownhostsfile" => {
+                    current_config.user_known_hosts_file = Some(PathBuf::from(expand_tilde(value)));
+                }
                 _ => {
                     // Ignore unknown options (for OpenSSH compatibility)
                 }
@@ -274,6 +304,12 @@ impl ConfigParser {
         }
         if config.key_rotation_interval.is_none() {
             config.key_rotation_interval = self.default_config.key_rotation_interval.or(Some(3600));
+        }
+        if config.strict_host_key_checking.is_none() {
+            config.strict_host_key_checking = self.default_config.strict_host_key_checking;
+        }
+        if config.user_known_hosts_file.is_none() {
+            config.user_known_hosts_file = self.default_config.user_known_hosts_file.clone();
         }
         
         // Merge QKD settings
@@ -336,6 +372,11 @@ impl ConfigParser {
             key_rotation_interval: host_config.key_rotation_interval.unwrap_or(3600),
             security_tier: SecurityTier::default(),
             quantum_native: true,  // Default to quantum-native transport
+            // Interactive tools ask on the terminal for an unknown host key.
+            strict_host_key_checking: host_config
+                .strict_host_key_checking
+                .unwrap_or(HostKeyChecking::Ask),
+            known_hosts_file: host_config.user_known_hosts_file,
         })
     }
 }
@@ -478,6 +519,37 @@ Host legacy-server
         // Test default (unset/unknown -> secure ML-KEM-1024, not auth-only Falcon)
         let unknown = parser.get_host_config("unknown-server");
         assert_eq!(unknown.kex_algorithm, Some(KexAlgorithm::MlKem1024));
+    }
+
+    #[test]
+    fn test_host_key_checking_directives() {
+        let config = r#"
+StrictHostKeyChecking accept-new
+
+Host pinned
+    Hostname pinned.example.com
+    StrictHostKeyChecking yes
+    UserKnownHostsFile /etc/qssh/known_hosts
+
+Host lax
+    StrictHostKeyChecking no
+        "#;
+        let parser = ConfigParser::parse(config).unwrap();
+        let pinned = parser.get_host_config("pinned");
+        assert_eq!(pinned.strict_host_key_checking, Some(HostKeyChecking::Strict));
+        assert_eq!(pinned.user_known_hosts_file, Some(PathBuf::from("/etc/qssh/known_hosts")));
+        // "no" never accepts a changed key; it only means trust on first use.
+        assert_eq!(
+            parser.get_host_config("lax").strict_host_key_checking,
+            Some(HostKeyChecking::AcceptNew)
+        );
+        assert_eq!(
+            parser.get_host_config("other").strict_host_key_checking,
+            Some(HostKeyChecking::AcceptNew)
+        );
+        let qssh = parser.to_qssh_config("pinned", Some("u".into())).unwrap();
+        assert_eq!(qssh.strict_host_key_checking, HostKeyChecking::Strict);
+        assert_eq!(qssh.known_hosts_file, Some(PathBuf::from("/etc/qssh/known_hosts")));
     }
 
     #[test]

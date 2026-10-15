@@ -10,7 +10,7 @@
 //!   qssh-node disconnect alice      # Disconnect from node
 
 use clap::{Parser, Subcommand};
-use qssh::{QsshConfig, PqAlgorithm, QsshClient, KexAlgorithm, ReconnectConfig, security_tiers::SecurityTier};
+use qssh::{QsshConfig, PqAlgorithm, QsshClient, KexAlgorithm, ReconnectConfig, HostKeyChecking, security_tiers::SecurityTier};
 use qssh::config::ConfigParser;
 use qssh::port_forward::PortForwardManager;
 use qssh::vault::SigningClient;
@@ -205,6 +205,12 @@ async fn main() {
                 key_rotation_interval: 3600,
                 security_tier: SecurityTier::default(),
                 quantum_native: use_quantum,
+                // Asks on the terminal the first time; a reconnect to a
+                // pinned node never asks, and a changed key is refused.
+                strict_host_key_checking: host_config
+                    .strict_host_key_checking
+                    .unwrap_or(HostKeyChecking::Ask),
+                known_hosts_file: host_config.user_known_hosts_file.clone(),
             };
 
             // Reconnect config: persistent by default (node operators need reliability)

@@ -20,6 +20,10 @@ use tokio::sync::{Mutex, mpsc};
 #[derive(Clone)]
 pub struct QsshServerConfig {
     pub listen_addr: String,
+    /// The server's identity: every handshake is signed with it and clients
+    /// pin its Falcon-512 public key. `new()` generates a throwaway one;
+    /// a real server replaces it with its persistent key (qsshd loads
+    /// `--host-key`).
     pub host_key: Arc<PqKeyExchange>,
     pub max_connections: usize,
     pub authorized_keys: HashMap<String, Vec<u8>>, // username -> public key
@@ -220,10 +224,9 @@ async fn handle_connection(
     let audit = &config.audit;
     audit.log("connect", None, Some(remote_addr), None, true).await;
 
-    // Perform handshake
-    // For now, recreate the host key since PqKeyExchange doesn't implement Clone
-    let host_key = PqKeyExchange::new()?;
-    let handshake = ServerHandshake::new(stream, host_key)
+    // Perform handshake with the server's persistent host key: clients pin
+    // it, so every connection must present the same one.
+    let handshake = ServerHandshake::new(stream, config.host_key.clone())
         .with_qkd_endpoint(config.qkd_endpoint.clone())
         .with_trusted_user_cas(config.trusted_user_ca_keys.clone());
     let (transport, username) = match handshake.perform().await {

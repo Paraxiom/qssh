@@ -64,6 +64,11 @@ impl PqSignature {
 
 /// Post-quantum key exchange using FN-DSA (Falcon) + SLH-DSA (SPHINCS+)
 /// Pure-Rust implementations — no C FFI.
+///
+/// Also the type of the server's persistent host key: qsshd signs each
+/// handshake transcript with `falcon_sk`, and clients pin `falcon_pk`.
+/// `Clone` copies the keys (it used to generate a new random pair).
+#[derive(Clone)]
 pub struct PqKeyExchange {
     /// SLH-DSA (SPHINCS+) for long-term identity (raw key bytes)
     pub sphincs_sk: Vec<u8>,
@@ -318,6 +323,15 @@ impl PqKeyExchange {
     }
 }
 
+/// Verify a Falcon-512 (FN-DSA, raw message) signature. A key or signature
+/// that does not decode is a failed verification.
+pub fn verify_falcon512(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    match fn_dsa::VerifyingKeyStandard::decode(public_key) {
+        Some(vk) => vk.verify(signature, &DOMAIN_NONE, &HASH_ID_RAW, message),
+        None => false,
+    }
+}
+
 /// Symmetric encryption using AES-256-GCM (NIST approved)
 pub struct SymmetricCrypto {
     cipher: Aes256Gcm,
@@ -505,6 +519,22 @@ mod tests {
         let sig = loaded.sign_falcon(msg).unwrap();
         let valid = loaded.verify_falcon(msg, &sig, &loaded.falcon_pk).unwrap();
         assert!(valid);
+    }
+
+    /// The host key is shared by every connection; a clone must be the same
+    /// key, not a fresh one.
+    #[test]
+    fn test_clone_copies_the_keys() {
+        let original = PqKeyExchange::new().unwrap();
+        let copy = original.clone();
+        assert_eq!(original.falcon_pk, copy.falcon_pk);
+        assert_eq!(original.falcon_sk, copy.falcon_sk);
+        assert_eq!(original.sphincs_pk, copy.sphincs_pk);
+        assert_eq!(original.sphincs_sk, copy.sphincs_sk);
+        let sig = copy.sign_falcon(b"m").unwrap();
+        assert!(verify_falcon512(&original.falcon_pk, b"m", &sig));
+        assert!(!verify_falcon512(&original.falcon_pk, b"other", &sig));
+        assert!(!verify_falcon512(b"not a key", b"m", &sig));
     }
 
     #[test]

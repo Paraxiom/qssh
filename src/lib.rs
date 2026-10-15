@@ -112,6 +112,45 @@ pub struct QsshConfig {
 
     /// Use quantum-native transport (768-byte indistinguishable frames)
     pub quantum_native: bool,
+
+    /// What to do with a server host key that known_hosts does not list.
+    /// A changed or revoked key is always refused.
+    #[serde(default)]
+    pub strict_host_key_checking: HostKeyChecking,
+
+    /// known_hosts file; `None` means `~/.qssh/known_hosts`.
+    #[serde(default)]
+    pub known_hosts_file: Option<std::path::PathBuf>,
+}
+
+/// Client policy for a server host key that known_hosts does not list yet.
+///
+/// Whatever the policy, a host key that differs from the one known_hosts
+/// lists for that host, or a revoked one, is refused, and a key is only
+/// pinned after the server has proved it holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HostKeyChecking {
+    /// Refuse unknown host keys; keys are added to known_hosts by hand.
+    #[default]
+    Strict,
+    /// Show the fingerprint and ask on the terminal (`/dev/tty`); refuse when
+    /// there is no terminal.
+    Ask,
+    /// Trust on first use: pin an unknown key without asking.
+    AcceptNew,
+}
+
+impl HostKeyChecking {
+    /// Parse a `StrictHostKeyChecking` value: `yes`, `ask`, `accept-new`.
+    /// `no` is read as `accept-new`: changed keys are refused regardless.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "yes" | "strict" => Some(Self::Strict),
+            "ask" => Some(Self::Ask),
+            "accept-new" | "acceptnew" | "no" | "off" => Some(Self::AcceptNew),
+            _ => None,
+        }
+    }
 }
 
 impl Default for QsshConfig {
@@ -131,6 +170,8 @@ impl Default for QsshConfig {
             key_rotation_interval: 3600,
             security_tier: SecurityTier::default(),  // T2: Hardened PQ
             quantum_native: true,  // Default to quantum-native transport
+            strict_host_key_checking: HostKeyChecking::Strict,
+            known_hosts_file: None,
         }
     }
 }
@@ -155,10 +196,10 @@ pub enum PqAlgorithm {
 /// Key exchange algorithm for QSSH handshake
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub enum KexAlgorithm {
-    /// Falcon-signed ephemeral shares (original QSSH, backward compatible).
-    /// NOTE: authentication only — the session key is derived from values sent
-    /// in cleartext, so this KEX provides no confidentiality. Kept for interop;
-    /// never selected as a silent default.
+    /// Falcon-signed ephemeral shares (original QSSH). The session key was
+    /// derived from values sent in cleartext: no confidentiality. Refused by
+    /// both client and server since 0.6.0; the variant remains so that a
+    /// configuration naming it fails with a clear message.
     FalconSignedShares,
     /// ML-KEM-768 (FIPS 203, NIST Level 3)
     MlKem768,

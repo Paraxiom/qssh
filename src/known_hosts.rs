@@ -91,24 +91,50 @@ impl KnownHosts {
 
         let reader = BufReader::new(file);
 
-        for line in reader.lines() {
+        for (lineno, line) in reader.lines().enumerate() {
             let line = line.map_err(|e| QsshError::Config(format!("Failed to read known_hosts: {}", e)))?;
 
             // Skip comments and empty lines
-            if line.trim().is_empty() || line.starts_with('#') {
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
                 continue;
             }
 
             // Parse host key entry
-            if let Ok(entry) = self.parse_line(&line) {
-                let hostname = entry.hostname.clone();
-                self.entries.entry(hostname)
-                    .or_default()
-                    .push(entry);
+            match self.parse_line(&line) {
+                Ok(entry) => {
+                    let hostname = entry.hostname.clone();
+                    self.entries.entry(hostname)
+                        .or_default()
+                        .push(entry);
+                }
+                Err(e) => log::warn!(
+                    "{}:{}: ignoring unreadable known_hosts line ({})",
+                    self.file_path.display(),
+                    lineno + 1,
+                    e
+                ),
             }
         }
 
         Ok(())
+    }
+
+    /// The name a host is recorded under: `host` for port 22, `[host]:port`
+    /// otherwise (the OpenSSH convention). Lookups, additions and the file
+    /// all use this form, so an entry reads back under the name it was
+    /// written with.
+    pub fn host_key_name(hostname: &str, port: u16) -> String {
+        if port == 22 {
+            hostname.to_string()
+        } else {
+            format!("[{}]:{}", hostname, port)
+        }
+    }
+
+    /// `~/.qssh/known_hosts`
+    pub fn default_path() -> PathBuf {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home).join(".qssh").join("known_hosts")
     }
 
     /// Parse a known_hosts line
@@ -130,25 +156,32 @@ impl KnownHosts {
             match parts[idx] {
                 "@revoked" => revoked = true,
                 "@cert-authority" => ca_key = true,
-                _ => {}
+                other => {
+                    return Err(QsshError::Config(format!("Unknown marker {}", other)));
+                }
             }
             idx += 1;
         }
 
-        // Parse hostname (may include port as [host]:port)
-        let (hostname, port) = if parts[idx].starts_with('[') {
-            // Format: [hostname]:port
-            let host_part = parts[idx].trim_start_matches('[');
-            let parts: Vec<&str> = host_part.split("]:").collect();
-            if parts.len() == 2 {
-                let port = parts[1].parse().ok();
-                (parts[0].to_string(), port)
-            } else {
-                (parts[idx].to_string(), None)
+        if parts.len() < idx + 3 {
+            return Err(QsshError::Config("Invalid known_hosts line".into()));
+        }
+
+        // Host pattern, kept as written (`[host]:port` for other ports than
+        // 22), except that `[host]:22` is recorded as `host`.
+        let token = parts[idx];
+        let mut port = None;
+        let mut hostname = token.to_string();
+        if let Some(rest) = token.strip_prefix('[') {
+            if let Some((host, p)) = rest.split_once("]:") {
+                if let Ok(p) = p.parse::<u16>() {
+                    port = Some(p);
+                    if p == 22 {
+                        hostname = host.to_string();
+                    }
+                }
             }
-        } else {
-            (parts[idx].to_string(), None)
-        };
+        }
         idx += 1;
 
         // Parse algorithm
@@ -193,48 +226,40 @@ impl KnownHosts {
         })
     }
 
-    /// Verify a host key
+    /// Verify a host key.
+    ///
+    /// Every entry whose pattern matches the host (exact name, wildcard or
+    /// hashed name) is considered. The key is `Revoked` if a matching
+    /// `@revoked` line lists it, `Known` if a matching entry lists it, and
+    /// `Changed` if matching entries exist but none lists it, whatever their
+    /// algorithm: a host with a pinned key never silently gains another.
+    /// `@cert-authority` lines are ignored (host certificates are not
+    /// supported).
     pub fn verify(&self, hostname: &str, port: u16, algorithm: PqAlgorithm, public_key: &[u8]) -> VerificationResult {
-        let fingerprint = Self::generate_fingerprint(public_key);
-        let lookup_key = if port != 22 {
-            format!("[{}]:{}", hostname, port)
-        } else {
-            hostname.to_string()
-        };
+        let name = Self::host_key_name(hostname, port);
+        let matching: Vec<&HostKey> = self
+            .entries
+            .iter()
+            .filter(|(pattern, _)| self.matches_pattern(&name, pattern))
+            .flat_map(|(_, entries)| entries.iter())
+            .collect();
 
-        // Check exact match first
-        if let Some(entries) = self.entries.get(&lookup_key) {
-            for entry in entries {
-                if entry.revoked {
-                    return VerificationResult::Revoked;
-                }
-
-                if entry.algorithm == algorithm {
-                    if entry.public_key == public_key {
-                        return VerificationResult::Known;
-                    } else {
-                        return VerificationResult::Changed {
-                            old_fingerprint: entry.fingerprint.clone(),
-                            new_fingerprint: fingerprint,
-                        };
-                    }
-                }
-            }
+        if matching.iter().any(|e| e.revoked && e.public_key == public_key) {
+            return VerificationResult::Revoked;
         }
 
-        // Check wildcard patterns
-        for (pattern, entries) in &self.entries {
-            if self.matches_pattern(hostname, pattern) {
-                for entry in entries {
-                    if entry.revoked && entry.public_key == public_key {
-                        return VerificationResult::Revoked;
-                    }
-
-                    if entry.algorithm == algorithm && entry.public_key == public_key {
-                        return VerificationResult::Known;
-                    }
-                }
-            }
+        let pins: Vec<&HostKey> = matching
+            .into_iter()
+            .filter(|e| !e.revoked && !e.ca_key)
+            .collect();
+        if pins.iter().any(|e| e.algorithm == algorithm && e.public_key == public_key) {
+            return VerificationResult::Known;
+        }
+        if let Some(pinned) = pins.first() {
+            return VerificationResult::Changed {
+                old_fingerprint: pinned.fingerprint.clone(),
+                new_fingerprint: Self::generate_fingerprint(public_key),
+            };
         }
 
         VerificationResult::Unknown
@@ -242,11 +267,7 @@ impl KnownHosts {
 
     /// Add a new host key
     pub fn add(&mut self, hostname: &str, port: u16, algorithm: PqAlgorithm, public_key: Vec<u8>) -> Result<()> {
-        let lookup_key = if port != 22 {
-            format!("[{}]:{}", hostname, port)
-        } else {
-            hostname.to_string()
-        };
+        let lookup_key = Self::host_key_name(hostname, port);
 
         let entry = HostKey {
             hostname: lookup_key.clone(),
@@ -273,11 +294,7 @@ impl KnownHosts {
 
     /// Remove a host key
     pub fn remove(&mut self, hostname: &str, port: u16) -> Result<()> {
-        let lookup_key = if port != 22 {
-            format!("[{}]:{}", hostname, port)
-        } else {
-            hostname.to_string()
-        };
+        let lookup_key = Self::host_key_name(hostname, port);
 
         self.entries.remove(&lookup_key);
         self.save()?;
@@ -287,11 +304,7 @@ impl KnownHosts {
 
     /// Mark a key as revoked
     pub fn revoke(&mut self, hostname: &str, port: u16, fingerprint: &str) -> Result<()> {
-        let lookup_key = if port != 22 {
-            format!("[{}]:{}", hostname, port)
-        } else {
-            hostname.to_string()
-        };
+        let lookup_key = Self::host_key_name(hostname, port);
 
         if let Some(entries) = self.entries.get_mut(&lookup_key) {
             for entry in entries {
@@ -389,20 +402,13 @@ impl KnownHosts {
         format!("SHA256:{}", BASE64.encode(hash))
     }
 
-    /// Check if hostname matches a pattern (supports wildcards)
+    /// Check if a host name (as given by [`KnownHosts::host_key_name`])
+    /// matches a known_hosts host field: a comma-separated list of patterns
+    /// with `*` and `?` wildcards and `!` negation, or one hashed name.
     fn matches_pattern(&self, hostname: &str, pattern: &str) -> bool {
-        // Simple wildcard matching
-        if pattern == "*" {
-            return true;
-        }
-
-        if let Some(domain) = pattern.strip_prefix("*.") {
-            // Match domain wildcard
-            return hostname.ends_with(domain);
-        }
-
         // OpenSSH hashed hostname format: |1|<base64-salt>|<base64-hash>
         // The hash is HMAC-SHA1(salt, hostname). We recompute and compare.
+        // (Only read, for files carried over; qssh never writes hashed names.)
         if let Some(remainder) = pattern.strip_prefix("|1|") {
             if let Some(sep) = remainder.find('|') {
                 let salt_b64 = &remainder[..sep];
@@ -418,7 +424,17 @@ impl KnownHosts {
             return false;
         }
 
-        hostname == pattern
+        let mut matched = false;
+        for item in pattern.split(',') {
+            if let Some(negated) = item.strip_prefix('!') {
+                if glob_match(negated, hostname) {
+                    return false;
+                }
+            } else if glob_match(item, hostname) {
+                matched = true;
+            }
+        }
+        matched
     }
 
     /// Ensure known_hosts file exists with proper permissions
@@ -463,6 +479,33 @@ impl KnownHosts {
             _ => Ok(false),
         }
     }
+}
+
+/// Case-insensitive glob match with `*` (any run) and `?` (one character).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 #[cfg(test)]
@@ -520,6 +563,84 @@ mod tests {
         assert!(known_hosts.matches_pattern("sub.example.com", "*.example.com"));
         assert!(known_hosts.matches_pattern("anything", "*"));
         assert!(!known_hosts.matches_pattern("example.org", "*.example.com"));
+        // `*.example.com` used to be a suffix test that matched this name.
+        assert!(!known_hosts.matches_pattern("evilexample.com", "*.example.com"));
+        assert!(known_hosts.matches_pattern("[h.example.com]:2222", "[*.example.com]:2222"));
+        assert!(!known_hosts.matches_pattern("[h.example.com]:2223", "[*.example.com]:2222"));
+        assert!(known_hosts.matches_pattern("b", "a,b,c"));
+        assert!(!known_hosts.matches_pattern("bad.example.com", "*.example.com,!bad.example.com"));
+        assert!(known_hosts.matches_pattern("h1", "h?"));
+        assert!(!known_hosts.matches_pattern("h10", "h?"));
+    }
+
+    /// Entries for ports other than 22 must read back under the name they
+    /// were written with. Before, `add` wrote `[host]:port` but `load` keyed
+    /// the entry by `host`, so after a restart a changed key on such a port
+    /// looked unknown (and trust on first use would have pinned it).
+    #[test]
+    fn non_default_port_entries_survive_a_reload() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("known_hosts");
+        let key = vec![1u8, 2, 3, 4, 5];
+        let other = vec![9u8, 9, 9];
+        {
+            let mut kh = KnownHosts::new(path.clone(), true).unwrap();
+            kh.add("server.example", 22222, PqAlgorithm::Falcon512, key.clone()).unwrap();
+        }
+        let kh = KnownHosts::new(path.clone(), true).unwrap();
+        assert!(matches!(
+            kh.verify("server.example", 22222, PqAlgorithm::Falcon512, &key),
+            VerificationResult::Known
+        ));
+        assert!(matches!(
+            kh.verify("server.example", 22222, PqAlgorithm::Falcon512, &other),
+            VerificationResult::Changed { .. }
+        ));
+        // Another port of the same host is another entry.
+        assert!(matches!(
+            kh.verify("server.example", 2222, PqAlgorithm::Falcon512, &key),
+            VerificationResult::Unknown
+        ));
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("[server.example]:22222 falcon512 "));
+    }
+
+    #[test]
+    fn a_pinned_key_of_another_algorithm_still_counts_as_changed() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("known_hosts");
+        std::fs::write(&path, format!("[h]:22222 sphincs+ {}\n", BASE64.encode([5u8; 32]))).unwrap();
+        let kh = KnownHosts::new(path, true).unwrap();
+        assert!(matches!(
+            kh.verify("h", 22222, PqAlgorithm::Falcon512, &[1u8; 897]),
+            VerificationResult::Changed { .. }
+        ));
+    }
+
+    #[test]
+    fn revoked_and_wildcard_entries() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("known_hosts");
+        let good = [1u8; 8];
+        let bad = [2u8; 8];
+        std::fs::write(
+            &path,
+            format!(
+                "[*.example.com]:22222 falcon512 {}\n@revoked * falcon512 {}\n",
+                BASE64.encode(good),
+                BASE64.encode(bad)
+            ),
+        )
+        .unwrap();
+        let kh = KnownHosts::new(path, true).unwrap();
+        assert!(matches!(kh.verify("a.example.com", 22222, PqAlgorithm::Falcon512, &good), VerificationResult::Known));
+        assert!(matches!(kh.verify("a.example.com", 22222, PqAlgorithm::Falcon512, &bad), VerificationResult::Revoked));
+        assert!(matches!(kh.verify("other.org", 22222, PqAlgorithm::Falcon512, &bad), VerificationResult::Revoked));
+        assert!(matches!(
+            kh.verify("a.example.com", 22222, PqAlgorithm::Falcon512, &[3u8; 8]),
+            VerificationResult::Changed { .. }
+        ));
+        assert!(matches!(kh.verify("other.org", 22222, PqAlgorithm::Falcon512, &good), VerificationResult::Unknown));
     }
 
     #[test]

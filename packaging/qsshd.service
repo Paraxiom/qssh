@@ -8,9 +8,11 @@ Wants=network-online.target
 Type=simple
 EnvironmentFile=/etc/qssh/qsshd.env
 
-# Generate a Falcon-512 host key on first start if one does not exist yet
-# (mirrors how OpenSSH generates host keys on install).
-ExecStartPre=/bin/sh -c 'test -f /etc/qssh/host_key || /usr/bin/qssh-keygen -t falcon512 -f /etc/qssh/host_key'
+# Generate the host key on first start if one does not exist yet (mirrors
+# how OpenSSH generates host keys on install). qsshd needs its own key format
+# (`qsshd --generate-keys`; a qssh-keygen key is refused) and never replaces an
+# existing key: clients pin it. The fingerprint is in the journal.
+ExecStartPre=/bin/sh -c 'test -f /etc/qssh/host_key || /usr/bin/qsshd --generate-keys --host-key /etc/qssh/host_key --listen ${QSSHD_LISTEN}'
 
 ExecStart=/usr/bin/qsshd --listen ${QSSHD_LISTEN} --host-key /etc/qssh/host_key --authorized-keys /etc/qssh/authorized_keys $QSSHD_OPTS
 

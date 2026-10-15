@@ -45,6 +45,36 @@ impl SessionKeyDerivation {
         })
     }
     
+    /// Derive the session keys of a protocol 0.3 handshake.
+    ///
+    /// HKDF-SHA3-256 over the shared secret, salted with the session ID. The
+    /// session ID hashes the whole handshake transcript and the KEM secret,
+    /// so peers that saw different transcripts derive different keys.
+    pub fn derive_keys_for_session(master_secret: &[u8], session_id: &[u8]) -> Result<SessionKeys> {
+        let hkdf = Hkdf::<Sha3_256>::new(Some(session_id), master_secret);
+
+        let mut client_write_key = [0u8; 32];
+        let mut server_write_key = [0u8; 32];
+        let mut client_write_iv = [0u8; 12];
+        let mut server_write_iv = [0u8; 12];
+
+        hkdf.expand(b"qssh 0.3 client write key", &mut client_write_key)
+            .map_err(|_| QsshError::Crypto("Key derivation failed".into()))?;
+        hkdf.expand(b"qssh 0.3 server write key", &mut server_write_key)
+            .map_err(|_| QsshError::Crypto("Key derivation failed".into()))?;
+        hkdf.expand(b"qssh 0.3 client write iv", &mut client_write_iv)
+            .map_err(|_| QsshError::Crypto("Key derivation failed".into()))?;
+        hkdf.expand(b"qssh 0.3 server write iv", &mut server_write_iv)
+            .map_err(|_| QsshError::Crypto("Key derivation failed".into()))?;
+
+        Ok(SessionKeys {
+            client_write_key,
+            server_write_key,
+            client_write_iv,
+            server_write_iv,
+        })
+    }
+
     /// Mix QKD key with PQC shared secret
     pub fn mix_quantum_classical(qkd_key: &[u8], pqc_secret: &[u8]) -> Vec<u8> {
         let mut hasher = Sha3_256::new();
@@ -93,6 +123,18 @@ mod tests {
         assert_ne!(keys.client_write_iv, keys.server_write_iv);
     }
     
+    #[test]
+    fn test_session_keys_depend_on_the_session_id() {
+        let secret = [0x42u8; 32];
+        let a = SessionKeyDerivation::derive_keys_for_session(&secret, &[1u8; 32]).unwrap();
+        let a2 = SessionKeyDerivation::derive_keys_for_session(&secret, &[1u8; 32]).unwrap();
+        let b = SessionKeyDerivation::derive_keys_for_session(&secret, &[2u8; 32]).unwrap();
+        assert_eq!(a.client_write_key, a2.client_write_key);
+        assert_ne!(a.client_write_key, b.client_write_key);
+        assert_ne!(a.server_write_key, b.server_write_key);
+        assert_ne!(a.client_write_key, a.server_write_key);
+    }
+
     #[test]
     fn test_quantum_mixing() {
         let qkd_key = vec![0xAA; 32];

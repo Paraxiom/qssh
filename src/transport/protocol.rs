@@ -7,7 +7,12 @@ use crate::{PqAlgorithm, KexAlgorithm};
 /// Represented as a (Major, Minor) tuple (e.g., 0.1)
 /// 0.2 (qssh 0.5.0): the in-band rekey moved to ML-KEM-1024 with a two-phase
 /// key switch (`RekeyInit` / `RekeyReply` / `NewKeys`); 0.1 peers are refused.
-pub const PROTOCOL_VERSION: (u8, u8) = (0, 2);
+/// 0.3 (qssh 0.6.0): the server is authenticated. It sends its persistent
+/// host key in `ServerHello` and signs the session ID, which covers the whole
+/// handshake transcript and the KEM secret (`HostAuth`); the client checks
+/// the key against known_hosts. `FalconSignedShares` is gone. 0.2 peers are
+/// refused.
+pub const PROTOCOL_VERSION: (u8, u8) = (0, 3);
 
 /// Protocol messages
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +62,11 @@ pub enum Message {
     /// Rekey, phase 3 (both directions): the last frame under the old keys.
     /// Every frame after it, in that direction, is under the new epoch.
     NewKeys,
+
+    /// Server authentication (protocol 0.3): the first frame under the new
+    /// keys, from the server. The client sends nothing else before it has
+    /// verified it.
+    HostAuth(HostAuthMessage),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,14 +94,12 @@ pub struct ServerHelloMessage {
     pub random: [u8; 32],
     /// Selected key exchange algorithm
     pub selected_kex: KexAlgorithm,
-    pub selected_sig: PqAlgorithm,
     pub selected_cipher: String,
-    /// Falcon public key (used for FalconSignedShares KEX)
-    pub falcon_public_key: Vec<u8>,
-    /// Key share for FalconSignedShares KEX
-    pub key_share: Vec<u8>,
-    /// Signature over key_share (for FalconSignedShares)
-    pub key_share_signature: Vec<u8>,
+    /// Algorithm of the server's persistent host key (Falcon-512).
+    pub host_key_algorithm: PqAlgorithm,
+    /// The server's persistent host public key. The client checks it against
+    /// known_hosts; the server proves it holds the key in `HostAuth`.
+    pub host_public_key: Vec<u8>,
     /// ML-KEM encapsulation key (used for MlKem768/MlKem1024 KEX)
     #[serde(default)]
     pub mlkem_encapsulation_key: Option<Vec<u8>>,
@@ -104,13 +112,6 @@ pub struct ServerHelloMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyExchangeMessage {
-    /// Falcon public key (for FalconSignedShares KEX)
-    pub falcon_public_key: Vec<u8>,
-    /// Key share for FalconSignedShares KEX
-    pub key_share: Vec<u8>,
-    /// Signature over key_share (for FalconSignedShares)
-    pub key_share_signature: Vec<u8>,
-    pub sphincs_public_key: Vec<u8>,
     /// ML-KEM ciphertext (used for MlKem768/MlKem1024 KEX)
     #[serde(default)]
     pub mlkem_ciphertext: Option<Vec<u8>>,
@@ -118,6 +119,16 @@ pub struct KeyExchangeMessage {
     #[serde(default)]
     pub x25519_public_key: Option<Vec<u8>>,
     pub qkd_proof: Option<Vec<u8>>,
+}
+
+/// The server's host authentication (protocol 0.3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostAuthMessage {
+    /// Falcon-512 signature, with the host key named in `ServerHello`, over
+    /// `"QSSH-HOST-AUTH-v1" || session_id`. The session ID hashes the
+    /// ClientHello, ServerHello and KeyExchange frames exactly as sent, and
+    /// the KEM shared secret.
+    pub signature: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

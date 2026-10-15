@@ -173,7 +173,7 @@ async fn async_main(args: Args) {
 
     // Generate keys mode
     if args.generate_keys {
-        if let Err(e) = generate_host_keys(&args.host_key).await {
+        if let Err(e) = generate_host_keys(&args.host_key, &args.listen).await {
             eprintln!("Failed to generate host keys: {}", e);
             process::exit(1);
         }
@@ -233,20 +233,31 @@ async fn async_main(args: Args) {
         None => log::info!("Certificate login disabled (no --trusted-user-ca-keys)"),
     }
 
-    // Load or generate host key
-    if args.host_key.exists() {
-        match load_host_key(&args.host_key).await {
-            Ok(_host_key) => {
-                log::info!("Loaded host key from {:?}", args.host_key);
-            }
-            Err(e) => {
-                log::error!("Failed to load host key from {:?}: {}", args.host_key, e);
-                log::error!("Delete the file and restart to regenerate, or run: qsshd --generate-keys");
-                process::exit(1);
-            }
+    // Host key: the server's persistent identity. Every handshake is signed
+    // with it and clients pin it, so there is no ephemeral fallback.
+    if !args.host_key.exists() {
+        eprintln!(
+            "No host key at {:?}. Clients pin the server's host key, so qsshd needs a persistent one.\n\
+             Create it with: qsshd --generate-keys --host-key {}",
+            args.host_key,
+            args.host_key.display()
+        );
+        process::exit(1);
+    }
+    match load_host_key(&args.host_key).await {
+        Ok(host_key) => {
+            log::info!("Loaded host key from {:?}", args.host_key);
+            log::info!(
+                "Host key fingerprint (Falcon-512): {}",
+                qssh::known_hosts::KnownHosts::generate_fingerprint(&host_key.falcon_pk)
+            );
+            config.host_key = std::sync::Arc::new(host_key);
         }
-    } else {
-        log::warn!("No host key found at {:?} — generating ephemeral key (run qsshd --generate-keys for persistence)", args.host_key);
+        Err(e) => {
+            log::error!("Failed to load host key from {:?}: {}", args.host_key, e);
+            log::error!("Delete the file and restart to regenerate, or run: qsshd --generate-keys");
+            process::exit(1);
+        }
     }
 
     if args.qkd {
@@ -342,7 +353,7 @@ async fn load_qkd_config(path: &PathBuf) -> Result<QkdFileConfig, Box<dyn std::e
 }
 
 /// Generate host keys and save to file
-async fn generate_host_keys(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+async fn generate_host_keys(path: &PathBuf, listen: &str) -> Result<(), Box<dyn std::error::Error>> {
     use qssh::crypto::PqKeyExchange;
 
     // Create directory if needed
@@ -354,31 +365,48 @@ async fn generate_host_keys(path: &PathBuf) -> Result<(), Box<dyn std::error::Er
     let host_key = PqKeyExchange::new()?;
     let key_bytes = host_key.to_bytes();
 
-    // Set restrictive permissions before writing
-    fs::write(path, &key_bytes).await?;
-    #[cfg(unix)]
+    // Created 0600 from the start: the file holds the private host key.
+    // Never replaced: clients pin this key, so a new one locks them all out.
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!(
+                    "{} already exists; it is this server's identity and clients have pinned it. \
+                     Remove it first if you really mean to replace it.",
+                    path.display()
+                )
+                .into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        file.write_all(&key_bytes)?;
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     }
 
-    // Also write the public key fingerprint for display
+    // The public half clients pin: the Falcon-512 key that signs handshakes.
     let pk_path = path.with_extension("pub");
-    let fingerprint = {
-        use sha2::{Sha256, Digest};
-        let mut hasher = Sha256::new();
-        hasher.update(host_key.public_bytes());
-        hasher.update(&host_key.falcon_pk);
-        let hash = hasher.finalize();
-        base64::engine::general_purpose::STANDARD_NO_PAD.encode(&hash[..])
-    };
-    let pub_content = format!(
-        "qssh-sphincs+falcon {} host@qsshd\n",
-        fingerprint,
-    );
-    fs::write(&pk_path, pub_content.as_bytes()).await?;
-    println!("Public key fingerprint: SHA256:{}", fingerprint);
+    let public_b64 = base64::engine::general_purpose::STANDARD.encode(&host_key.falcon_pk);
+    let fingerprint = qssh::known_hosts::KnownHosts::generate_fingerprint(&host_key.falcon_pk);
+    let host = hostname::get()
+        .ok()
+        .and_then(|h| h.into_string().ok())
+        .unwrap_or_else(|| "qsshd".to_string());
+    fs::write(&pk_path, format!("qssh-falcon512 {} host@{}\n", public_b64, host).as_bytes()).await?;
+    println!("Host key fingerprint (Falcon-512): {}", fingerprint);
     println!("Public key saved to: {:?}", pk_path);
+    println!("Clients show this fingerprint on first connection; compare it before accepting.");
+    let port = listen.rsplit_once(':').map(|(_, p)| p).unwrap_or("22222");
+    println!("To provision a client in advance, add this line to its ~/.qssh/known_hosts");
+    println!("(use the name and port clients dial; {} is the --listen port):", port);
+    println!("[{}]:{} falcon512 {}", host, port, public_b64);
 
     Ok(())
 }

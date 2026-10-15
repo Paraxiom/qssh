@@ -391,11 +391,5 @@ impl P2pConnection {
     }
 }
 
-// Implement Clone for PqKeyExchange (needed for P2pSession cloning)
-impl Clone for PqKeyExchange {
-    fn clone(&self) -> Self {
-        // Re-generate keys since the crypto structs don't implement Clone
-        // In production, store serialized keys instead
-        PqKeyExchange::new().expect("Failed to clone PqKeyExchange")
-    }
-}
+// PqKeyExchange derives Clone (src/crypto/mod.rs) and copies its keys. The
+// impl that used to live here generated a new random key pair instead.

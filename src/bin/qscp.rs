@@ -1,7 +1,7 @@
 //! QSCP - Quantum-secure file copy (using SFTP protocol)
 
 use clap::Parser;
-use qssh::{QsshConfig, PqAlgorithm, QsshClient, security_tiers::SecurityTier};
+use qssh::{QsshConfig, PqAlgorithm, QsshClient, HostKeyChecking, security_tiers::SecurityTier};
 use qssh::sftp_client::SftpClient;
 use std::path::Path;
 use tokio::fs;
@@ -40,6 +40,16 @@ struct Args {
     /// Show progress
     #[clap(long)]
     progress: bool,
+
+    /// What to do when the server's host key is not in known_hosts yet:
+    /// `yes` refuses, `ask` asks on the terminal (the default), `accept-new`
+    /// pins it. A host key that differs from the pinned one is always refused.
+    #[clap(long = "strict-host-key-checking", value_name = "yes|ask|accept-new")]
+    strict_host_key_checking: Option<String>,
+
+    /// known_hosts file (default: ~/.qssh/known_hosts)
+    #[clap(long = "known-hosts", value_name = "PATH")]
+    known_hosts: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
@@ -73,7 +83,16 @@ async fn main() {
     }
 }
 
-fn make_config(host: &str, port: u16, username: String, qkd: bool) -> QsshConfig {
+fn make_config(host: &str, username: String, args: &Args) -> QsshConfig {
+    let port = args.port;
+    let qkd = args.qkd;
+    let strict_host_key_checking = match args.strict_host_key_checking.as_deref() {
+        Some(value) => HostKeyChecking::parse(value).unwrap_or_else(|| {
+            eprintln!("Error: --strict-host-key-checking takes yes, ask or accept-new");
+            std::process::exit(1);
+        }),
+        None => HostKeyChecking::Ask,
+    };
     QsshConfig {
         server: format!("{}:{}", host, port),
         username,
@@ -89,6 +108,8 @@ fn make_config(host: &str, port: u16, username: String, qkd: bool) -> QsshConfig
         key_rotation_interval: 3600,
         security_tier: SecurityTier::default(),
         quantum_native: true,
+        strict_host_key_checking,
+        known_hosts_file: args.known_hosts.clone(),
     }
 }
 
@@ -96,7 +117,7 @@ async fn upload_files(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let (remote, remote_path) = parse_remote(&args.destination)?;
     let (username, host) = parse_user_host(&remote)?;
 
-    let config = make_config(&host, args.port, username, args.qkd);
+    let config = make_config(&host, username, args);
     let mut client = QsshClient::new(config);
     client.connect().await?;
 
@@ -132,7 +153,7 @@ async fn download_files(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let (remote, remote_path) = parse_remote(remote_source)?;
     let (username, host) = parse_user_host(&remote)?;
 
-    let config = make_config(&host, args.port, username, args.qkd);
+    let config = make_config(&host, username, args);
     let mut client = QsshClient::new(config);
     client.connect().await?;
 
