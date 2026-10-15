@@ -1,13 +1,14 @@
 # qssh
 
-**A post-quantum secure shell in pure Rust, with its own protocol.**
+**A post-quantum secure shell written in Rust, with its own protocol.**
 
 qssh is a secure shell, file copy and key agent written from scratch in
 Rust around post-quantum primitives: ML-KEM-1024 key exchange and Falcon-512
 authentication of both the server and the user. It replaces the SSH
 toolchain when both ends run qssh: it speaks its own protocol by design,
-shares no code with OpenSSH or OpenSSL, and does not interoperate with
-OpenSSH peers.
+shares no code with OpenSSH, and does not interoperate with OpenSSH peers.
+The protocol code does not use OpenSSL, but the crate depends on it on Linux
+(see "Dependencies" below).
 
 ---
 
@@ -56,7 +57,7 @@ key switch and a single reader; both ends must run 0.5.0.
 | **Tests** | Library unit tests and integration tests (`cargo test`), run in CI |
 | **Lean 4** | 71 lemmas on parameter and structural conformance, zero sorries, Mathlib v4.27.0. Not proofs of protocol security. |
 | **Patents** | None. Patent-free by design. |
-| **Dependencies** | Rust code, no OpenSSH fork. Not zero C: the `zstd` and `lz4` crates compile C code that is linked into the binaries. |
+| **Dependencies** | Rust code, no OpenSSH fork. Not zero C: the `zstd` and `lz4` crates compile C code that is linked into the binaries. On Linux, `reqwest` (used by the QRNG and QKD HTTP clients) depends on `native-tls`, which builds `openssl-sys` against the system OpenSSL, so Linux builds, the `.deb` included, depend on OpenSSL (the Docker image installs `libssl3`). On macOS `native-tls` uses the system Security framework. The optional `qkd` feature adds `blake3` (via `winterfell`), which also compiles C code. The SSH protocol itself (key exchange, signatures, AES-256-GCM) does not call OpenSSL. |
 | **Other harnesses** | Kani and Verus harnesses exist in `kani-proofs/` and `verus-proofs/`; they are not run in CI and no claim rests on them. |
 
 ## Where qssh Stands
@@ -68,8 +69,10 @@ in three ways:
 - **Post-quantum authentication.** Falcon-512 host and user keys, which
   OpenSSH does not ship yet. (Before 0.6.0 the host key was not used: see
   the notice above.)
-- **A single Rust codebase.** No OpenSSH or OpenSSL code and no GSSAPI.
-  Vulnerability classes that live in those code paths (for example the
+- **A single Rust codebase.** No OpenSSH code, no GSSAPI, and no OpenSSL
+  in the protocol path (on Linux the crate depends on OpenSSL through the
+  HTTP client used for QRNG and QKD; see "Dependencies"). Vulnerability classes that live in the
+  OpenSSH and GSSAPI code paths (for example the
   OpenSSH GSSAPI pre-authentication crash CVE-2026-3497) do not exist here by
   construction. That says nothing about qssh's own bugs: see the notices
   above for the ones we found and fixed.

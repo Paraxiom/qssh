@@ -1,7 +1,10 @@
 # Kani Bounded Model Checking — paraxiom-qssh
 
-Tier 1 formal verification using [Kani](https://model-checking.github.io/kani/)
-for panic-freedom, integer safety, and memory safety of the highest-risk code paths.
+Bounded model checking harnesses for [Kani](https://model-checking.github.io/kani/),
+aimed at panic freedom, integer safety and memory safety of some high-risk code
+paths. They are not run in CI, and no release claim rests on them: a harness
+proves a property only within its bounds, and only when it has actually been run
+against the current code.
 
 ## Setup
 

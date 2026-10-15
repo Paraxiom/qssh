@@ -7,7 +7,25 @@ license = "GPL-3.0-only"
 description = "Post-quantum secure shell in Rust with its own protocol: ML-KEM-1024 key exchange, Falcon-512 server and user authentication"
 repository = "https://github.com/Paraxiom/qssh"
 readme = "README.md"
-exclude = ["lean/", "target/package/"]
+# What the published crate contains: the code, its tests and the release
+# documents. The design notes in docs/, the proof harnesses and the deployment
+# scripts stay in the repository (several docs/ files predate the 2026-10
+# review and overstate what was verified; they are not release documents).
+include = [
+    "/src/**",
+    "/tests/**",
+    "/examples/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/SECURITY.md",
+    "/SECURITY-ADVISORY-0.6.0.md",
+    "/LICENSE*",
+    "/packaging/qsshd.service",
+    "/packaging/qsshd.env",
+    "/docs/PACKAGING.md",
+]
 
 [workspace]
 
