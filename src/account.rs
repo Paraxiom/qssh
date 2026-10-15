@@ -194,6 +194,51 @@ impl Account {
         }
         Ok(())
     }
+
+    /// Give the session's terminal to the account, as OpenSSH does: owner
+    /// the account, group `tty`, mode 0620, so `write` and `wall` (setgid
+    /// `tty`) can reach it and nobody else can. The account's primary group
+    /// is not used: on macOS it is `staff` for every user, and on some Linux
+    /// systems all users share `users`, so 0620 with it would let other users
+    /// write to the terminal. Without a `tty` group the terminal is 0600.
+    /// Nothing to do when the daemon already runs as the account.
+    pub fn give_terminal(&self, tty: &std::path::Path) -> Result<()> {
+        if self.session_identity()? != SessionIdentity::SwitchFromRoot {
+            return Ok(());
+        }
+        let (gid, mode) = match tty_group() {
+            Some(gid) => (gid, 0o620),
+            None => (self.gid, 0o600),
+        };
+        std::os::unix::fs::chown(tty, Some(self.uid), Some(gid))?;
+        std::fs::set_permissions(tty, std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+        Ok(())
+    }
+}
+
+/// The gid of the `tty` group, if the group database has one.
+pub(crate) fn tty_group() -> Option<libc::gid_t> {
+    let name = CString::new("tty").ok()?;
+    let mut buf_len: usize = match unsafe { libc::sysconf(libc::_SC_GETGR_R_SIZE_MAX) } {
+        n if n > 0 => n as usize,
+        _ => 4096,
+    };
+    loop {
+        let mut buf = vec![0 as libc::c_char; buf_len];
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrnam_r(name.as_ptr(), &mut grp, buf.as_mut_ptr(), buf.len(), &mut result)
+        };
+        if rc == libc::ERANGE && buf_len < (1 << 20) {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        return Some(grp.gr_gid);
+    }
 }
 
 /// Supplementary groups of an account (primary group included).
@@ -285,6 +330,16 @@ mod tests {
                 SessionIdentity::SwitchFromRoot
             }
         );
+    }
+
+    /// The terminal goes to the `tty` group, never to the account's primary
+    /// group (shared by every user on macOS). macOS and the usual Linux
+    /// distributions have a `tty` group that is not anyone's primary group.
+    #[test]
+    fn the_terminal_group_is_tty_not_the_primary_group() {
+        let tty = tty_group().expect("this system has a tty group");
+        let me = Account::lookup(&whoami::username()).unwrap();
+        assert_ne!(tty, me.gid);
     }
 
     #[test]

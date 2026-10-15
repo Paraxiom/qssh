@@ -69,14 +69,11 @@ impl ShellSessionThread {
             account.home.display()
         );
 
-        // The terminal belongs to the account for the session.
+        // The terminal belongs to the account for the session (group tty,
+        // 0620, as with OpenSSH; never the account's shared primary group).
         if identity == crate::account::SessionIdentity::SwitchFromRoot {
             if let Some(tty) = tty_name(slave_fd) {
-                account.give(&tty)?;
-                let _ = std::fs::set_permissions(
-                    &tty,
-                    std::os::unix::fs::PermissionsExt::from_mode(0o620),
-                );
+                account.give_terminal(&tty)?;
             }
         }
 
