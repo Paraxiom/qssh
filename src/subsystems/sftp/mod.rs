@@ -59,6 +59,17 @@ impl SftpSubsystem {
         }
     }
 
+    /// SFTP for a local account, starting in its home directory (from the
+    /// user database, not guessed from the name).
+    pub fn new_for_account(username: String, home_dir: PathBuf) -> Self {
+        SftpSubsystem {
+            sftp_session: SftpSession::for_user(username, home_dir.clone()),
+            _root_dir: home_dir,
+            handles: HashMap::new(),
+            next_handle_id: 1,
+        }
+    }
+
     pub fn with_root(root_dir: PathBuf) -> Self {
         SftpSubsystem {
             sftp_session: SftpSession::new(),

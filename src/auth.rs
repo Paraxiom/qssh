@@ -45,8 +45,9 @@ pub struct KeyOptions {
 
 /// Manages authorized keys for users
 pub struct AuthorizedKeysManager {
-    /// Base path for authorized_keys files
-    base_path: PathBuf,
+    /// Base path for authorized_keys files (`<base>/<user>/.qssh/...`);
+    /// `None`: the account's home directory from the user database.
+    base_path: Option<PathBuf>,
     /// Cache of loaded keys
     cache: tokio::sync::Mutex<HashMap<String, Vec<AuthorizedKey>>>,
 }
@@ -55,7 +56,16 @@ impl AuthorizedKeysManager {
     /// Create new authorized keys manager
     pub fn new(base_path: PathBuf) -> Self {
         Self {
-            base_path,
+            base_path: Some(base_path),
+            cache: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Look keys up under each account's home directory, as the system user
+    /// database gives it (`~user/.qssh/authorized_keys`, then `.ssh`).
+    pub fn from_account_homes() -> Self {
+        Self {
+            base_path: None,
             cache: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -70,17 +80,19 @@ impl AuthorizedKeysManager {
             }
         }
         
-        // Construct path to authorized_keys file
+        // The login name comes from the network: it must be a plain login
+        // name before it goes anywhere near a path.
+        if !crate::account::is_valid_username(username) {
+            return Err(QsshError::Connection(format!("Invalid login name {:?}", username)));
+        }
+        let home = match &self.base_path {
+            Some(base) => base.join(username),
+            None => crate::account::Account::lookup(username)?.home,
+        };
+
         // Try .qssh first, then fall back to .ssh
-        let qssh_path = self.base_path
-            .join(username)
-            .join(".qssh")
-            .join("authorized_keys");
-        
-        let ssh_path = self.base_path
-            .join(username)
-            .join(".ssh")
-            .join("authorized_keys");
+        let qssh_path = home.join(".qssh").join("authorized_keys");
+        let ssh_path = home.join(".ssh").join("authorized_keys");
         
         let keys_path = if qssh_path.exists() {
             qssh_path
@@ -238,16 +250,12 @@ impl AuthorizedKeysManager {
 }
 
 /// Create default authorized_keys manager for system
+/// `QSSH_AUTH_PATH=<dir>` replaces the home directories with `<dir>/<user>`.
 pub fn system_authorized_keys() -> AuthorizedKeysManager {
-    let base_path = std::env::var("QSSH_AUTH_PATH")
-        .unwrap_or_else(|_| {
-            #[cfg(target_os = "macos")]
-            { "/Users".to_string() }
-            #[cfg(not(target_os = "macos"))]
-            { "/home".to_string() }
-        });
-
-    AuthorizedKeysManager::new(PathBuf::from(base_path))
+    match std::env::var("QSSH_AUTH_PATH") {
+        Ok(base_path) => AuthorizedKeysManager::new(PathBuf::from(base_path)),
+        Err(_) => AuthorizedKeysManager::from_account_homes(),
+    }
 }
 
 /// Password authentication manager
@@ -411,6 +419,23 @@ pub fn system_password_auth() -> PasswordAuthManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The login name comes from the network. 0.5.0 joined it into the
+    /// authorized_keys path as is, so `../victim` read another directory's
+    /// keys (CBOM finding 5).
+    #[tokio::test]
+    async fn a_login_name_cannot_leave_the_base_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("home");
+        let victim = dir.path().join("victim").join(".qssh");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("authorized_keys"), "qssh-falcon512 AAAA victim@host\n").unwrap();
+        let mgr = AuthorizedKeysManager::new(base);
+        assert!(mgr.load_user_keys("../victim").await.is_err());
+        assert!(mgr.load_user_keys("..").await.is_err());
+        assert!(mgr.load_user_keys("a/b").await.is_err());
+    }
 
     #[test]
     fn test_parse_simple_key() {

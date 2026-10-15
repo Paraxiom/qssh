@@ -43,6 +43,11 @@ impl ShellSessionThread {
     ) -> Result<Self> {
         log::info!("Spawning thread-based PTY shell for user {} on channel {}", username, channel_id);
         
+        // The session runs as the logged-in account: its shell, home,
+        // identity and groups, never the daemon's (CBOM finding 3).
+        let account = crate::account::Account::lookup(&username)?;
+        let identity = account.session_identity()?;
+
         // Create PTY
         let pty = PtyThread::new()?;
         pty.set_size(height, width)?;
@@ -54,26 +59,27 @@ impl ShellSessionThread {
         let slave_stdout = unsafe { libc::dup(slave_fd) };
         let slave_stderr = unsafe { libc::dup(slave_fd) };
         
-        // Detect the user's shell
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| {
-            // Try to get from passwd file
-            if std::path::Path::new("/bin/zsh").exists() {
-                "/bin/zsh".to_string()
-            } else {
-                "/bin/bash".to_string()
+        let shell = account.shell.clone();
+
+        log::info!(
+            "Starting shell {} for user {} (uid {}) with home {}",
+            shell.display(),
+            username,
+            account.uid,
+            account.home.display()
+        );
+
+        // The terminal belongs to the account for the session.
+        if identity == crate::account::SessionIdentity::SwitchFromRoot {
+            if let Some(tty) = tty_name(slave_fd) {
+                account.give(&tty)?;
+                let _ = std::fs::set_permissions(
+                    &tty,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o620),
+                );
             }
-        });
-        
-        // Get actual home directory
-        let home_dir = std::env::var("HOME").unwrap_or_else(|_| {
-            #[cfg(target_os = "macos")]
-            { format!("/Users/{}", username) }
-            #[cfg(not(target_os = "macos"))]
-            { format!("/home/{}", username) }
-        });
-        
-        log::info!("Starting shell {} for user {} with home {}", shell, username, home_dir);
-        
+        }
+
         // Spawn shell with PTY slave
         let mut cmd = Command::new(&shell);
         cmd.arg("-il")  // -i for interactive, -l for login shell
@@ -81,16 +87,8 @@ impl ShellSessionThread {
            .stdout(unsafe { Stdio::from_raw_fd(slave_stdout) })
            .stderr(unsafe { Stdio::from_raw_fd(slave_stderr) })
            .kill_on_drop(true);
-        
-        // Set environment
-        cmd.env("USER", &username);
-        cmd.env("HOME", &home_dir);
-        cmd.env("SHELL", &shell);
-        cmd.env("TERM", term.unwrap_or_else(|| "xterm-256color".to_string()));
-        cmd.env("PATH", std::env::var("PATH").unwrap_or_else(|_| 
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()));
-        
-        // Set up process session
+
+        // Set up process session (needs to run before privileges are dropped)
         unsafe {
             cmd.pre_exec(move || {
                 // Create a new session
@@ -106,6 +104,11 @@ impl ShellSessionThread {
                 Ok(())
             });
         }
+
+        // Identity, groups, environment (USER, LOGNAME, HOME, SHELL, and a
+        // fresh PATH when switching from root) and working directory.
+        account.prepare_command(&mut cmd)?;
+        cmd.env("TERM", term.unwrap_or_else(|| "xterm-256color".to_string()));
         
         // Don't spawn yet - save the command for run()
         // This ensures the shell starts AFTER the PTY threads are ready
@@ -283,4 +286,14 @@ impl ShellSessionThread {
         
         Ok(())
     }
+}
+/// Path of the terminal open on `fd`, if any.
+fn tty_name(fd: libc::c_int) -> Option<std::path::PathBuf> {
+    let mut buf = vec![0 as libc::c_char; 256];
+    let rc = unsafe { libc::ttyname_r(fd, buf.as_mut_ptr(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+    Some(std::path::PathBuf::from(name.to_string_lossy().into_owned()))
 }

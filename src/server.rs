@@ -182,6 +182,9 @@ impl AgentForwardState {
             handle.abort();
         }
         let _ = std::fs::remove_file(&self.socket_path);
+        if let Some(dir) = std::path::Path::new(&self.socket_path).parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
         log::debug!("Cleaned up agent socket: {}", self.socket_path);
     }
 }
@@ -241,6 +244,16 @@ async fn handle_connection(
     };
 
     log::info!("User {} authenticated successfully", username);
+
+    // Everything this session starts runs as the login's local account; a
+    // daemon that cannot act as it (not root, another account) stops here.
+    // The handshake already refuses such logins; this is the second check.
+    if let Err(e) = crate::account::Account::lookup(&username)
+        .and_then(|account| account.session_identity())
+    {
+        audit.log("session", Some(&username), Some(remote_addr), Some(&format!("refused: {}", e)), false).await;
+        return Err(e);
+    }
     
     // Create connection state
     let connection = ClientConnection {
@@ -377,6 +390,20 @@ async fn handle_global_request(
     match req.request_type {
         GlobalRequestType::TcpipForward { bind_host, bind_port } => {
             log::info!("User {} requesting tcpip-forward on {}:{}", username, bind_host, bind_port);
+
+            // The listener is opened by qsshd. Ports below 1024 are for root
+            // only, as with OpenSSH: a root qsshd must not open them for
+            // another account.
+            let is_root_login = crate::account::Account::lookup(username)
+                .map(|a| a.uid == 0)
+                .unwrap_or(false);
+            if bind_port != 0 && bind_port < 1024 && !is_root_login {
+                log::warn!("Refused remote forward of privileged port {} for {}", bind_port, username);
+                if req.want_reply {
+                    transport.send_message(&Message::GlobalRequestFailure).await?;
+                }
+                return Ok(());
+            }
 
             // Determine the bind address — empty or "0.0.0.0" means all interfaces
             let bind_addr = if bind_host.is_empty() || bind_host == "0.0.0.0" {
@@ -1014,19 +1041,25 @@ async fn handle_channel_message(
             log::info!("User {} requesting agent forwarding on channel {}", username, channel_id);
             audit.log("agent_forward", Some(username), None, None, true).await;
 
-            // Create a per-session Unix socket for SSH_AUTH_SOCK
-            let socket_dir = format!("/tmp/qssh-agent-{}", std::process::id());
-            let _ = std::fs::create_dir_all(&socket_dir);
+            // A new private directory per request (never an existing one:
+            // the name is unpredictable and creation fails if it exists),
+            // owned by the login's account so its shell can reach the socket.
+            let account = crate::account::Account::lookup(username)?;
+            let socket_dir = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut suffix = [0u8; 8];
+                rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut suffix);
+                let dir = format!("/tmp/qssh-agent-{}-{}", std::process::id(), hex::encode(suffix));
+                std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+                account.give(std::path::Path::new(&dir))?;
+                dir
+            };
             let socket_path = format!("{}/agent.{}", socket_dir, channel_id);
-
-            // Remove stale socket if it exists
-            let _ = std::fs::remove_file(&socket_path);
 
             // Bind listener
             match tokio::net::UnixListener::bind(&socket_path) {
                 Ok(listener) => {
-                    // Set socket permissions to 0600 (owner only)
-                    #[cfg(unix)]
+                    // Owner only, and the owner is the account.
                     {
                         use std::os::unix::fs::PermissionsExt;
                         let _ = std::fs::set_permissions(
@@ -1034,6 +1067,7 @@ async fn handle_channel_message(
                             std::fs::Permissions::from_mode(0o600),
                         );
                     }
+                    account.give(std::path::Path::new(&socket_path))?;
 
                     log::info!("Agent forwarding socket created: {}", socket_path);
 
@@ -1186,7 +1220,29 @@ async fn handle_subsystem_request(
             log::info!("Starting SFTP subsystem for user {}", username);
 
             // Create SFTP subsystem
-            let mut sftp = crate::subsystems::sftp::SftpSubsystem::new_for_user(username.to_string());
+            // SFTP runs inside qsshd, so it is only served when qsshd
+            // already runs as the account. A root qsshd does not serve SFTP
+            // to other accounts: it would read and write files as root
+            // (CBOM finding 3). Shell and exec switch identity per process.
+            let account = match crate::account::Account::lookup(username)
+                .and_then(|a| a.session_identity().map(|id| (a, id)))
+            {
+                Ok((account, crate::account::SessionIdentity::AlreadyThisAccount)) => account,
+                Ok((_, crate::account::SessionIdentity::SwitchFromRoot)) | Err(_) => {
+                    log::warn!("SFTP refused for {}: qsshd does not run as that account", username);
+                    let error_msg = b"SFTP is only available when qsshd runs as the logged-in account\n".to_vec();
+                    transport.send_message(&Message::Channel(ChannelMessage::Data {
+                        channel_id,
+                        data: error_msg,
+                    })).await?;
+                    transport.send_message(&Message::Channel(ChannelMessage::Eof { channel_id })).await?;
+                    return Ok(());
+                }
+            };
+            let mut sftp = crate::subsystems::sftp::SftpSubsystem::new_for_account(
+                username.to_string(),
+                account.home.clone(),
+            );
 
             // Run SFTP subsystem
             if let Err(e) = sftp.run(channel_id, transport.clone()).await {
@@ -1227,13 +1283,21 @@ async fn handle_exec_request(
 ) -> Result<()> {
     log::info!("User {} executing: {}", username, command);
     
-    // Execute command (in production, use proper sandboxing)
-    match tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(&command)
-        .output()
-        .await
-    {
+    // Run the command with the account's shell and identity (CBOM finding
+    // 3: 0.5.0 ran it as the daemon, root in the packaged service).
+    let mut cmd = match crate::account::Account::lookup(username) {
+        Ok(account) => {
+            let mut cmd = tokio::process::Command::new(&account.shell);
+            cmd.arg("-c").arg(&command).stdin(std::process::Stdio::null());
+            account.prepare_command(&mut cmd).map(|_| cmd)
+        }
+        Err(e) => Err(e),
+    };
+    let spawned = match cmd.as_mut() {
+        Ok(cmd) => cmd.output().await.map_err(QsshError::from),
+        Err(e) => Err(QsshError::Connection(e.to_string())),
+    };
+    match spawned {
         Ok(output) => {
             if !output.stdout.is_empty() {
                 let response = Message::Channel(ChannelMessage::Data {

@@ -990,8 +990,21 @@ impl ServerHandshake {
         };
         let user_payload = user_auth_payload(&session_id, &auth_msg.username);
 
+        // The login name must be a local account this daemon can start a
+        // session for (any account as root, its own account otherwise).
+        // Sessions run with that account's identity (src/account.rs).
+        let account_ok = match crate::account::Account::lookup(&auth_msg.username)
+            .and_then(|account| account.session_identity())
+        {
+            Ok(_) => true,
+            Err(e) => {
+                log::warn!("Login refused: {}", e);
+                false
+            }
+        };
+
         // Verify authentication
-        let authorized = match &auth_msg.auth_method {
+        let credentials_ok = match &auth_msg.auth_method {
             AuthMethod::PublicKey {
                 algorithm: _,
                 public_key,
@@ -1130,6 +1143,7 @@ impl ServerHandshake {
             }
         };
 
+        let authorized = account_ok && credentials_ok;
         if !authorized {
             let disconnect = Message::Disconnect(crate::transport::protocol::DisconnectMessage {
                 reason_code: crate::transport::protocol::disconnect_reasons::AUTHENTICATION_FAILED,
