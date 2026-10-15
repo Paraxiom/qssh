@@ -66,6 +66,13 @@ if [ -f "$KEYS_FILE" ]; then
             useradd -M -d "/home/$username" -s /bin/bash "$username"
         fi
         user_home=$(getent passwd "$username" | cut -d: -f6)
+        # Only root and accounts living under /home are provisioned. The name
+        # comes from a key comment, so a comment like "x@bin" must not touch
+        # the image's system accounts (whose homes are /bin, /usr/sbin...).
+        if [ "$username" != "root" ] && [ "$user_home" != "/home/$username" ]; then
+            echo "Skipping system account: $username (home $user_home)"
+            continue
+        fi
         user_group=$(id -gn "$username")
         user_qssh="$user_home/.qssh"
 
@@ -78,13 +85,22 @@ if [ -f "$KEYS_FILE" ]; then
         user_keys="$user_qssh/authorized_keys"
         if [ ! -f "$user_keys" ]; then
             echo "Provisioning authorized_keys for user: $username"
-            # Extract all keys for this user
-            grep -E "(^qssh-.*${username}|^${username}[[:space:]])" "$KEYS_FILE" > "$user_keys" 2>/dev/null || true
+            # Keys for exactly this user: the name before "@" in the comment
+            # (standard format) or the first field (QSSH format). Sessions
+            # run as the account, so a substring match (before 0.6.0,
+            # "bobby@host" also went to "bob") would let one user log in as
+            # another.
+            awk -v u="$username" '{
+                if ($1 ~ /^qssh-/) { c = $NF; sub(/@.*/, "", c); if (c == u) print }
+                else if ($1 == u) print
+            }' "$KEYS_FILE" > "$user_keys"
         fi
 
         # Sessions run as the account, so its files must belong to it. The
         # uid can change when the container is recreated: fix it each start.
-        chown "$username:$user_group" "$user_home"
+        if [ "$user_home" = "/home/$username" ]; then
+            chown "$username:$user_group" "$user_home"
+        fi
         chown -R "$username:$user_group" "$user_qssh"
         chmod 700 "$user_qssh"
         chmod 600 "$user_keys"

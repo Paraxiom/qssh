@@ -68,8 +68,10 @@ with qsshd's own identity. The packaged systemd service runs qsshd as root,
 so on a packaged install every login (including one obtained through
 issue 1) had root privileges, and SFTP could read and write any file. (As
 shipped, the packaged service could not start until the administrator
-created a host key with `qsshd --generate-keys`, because its start-up step
-wrote a key in a format qsshd rejects; that is also fixed in 0.6.0. Where it
+created a host key with `qsshd --generate-keys`: its start-up step ran
+qssh-keygen, whose format qsshd rejects, and under the unit's
+`ProtectSystem=full` it could not write to `/etc` at all. This was found by
+reading the unit, not by running it; it is fixed in 0.6.0. Where the service
 did run, it ran as root.)
 The login name sent by the client was also joined into a file path without
 checks when looking up `authorized_keys`.
@@ -125,11 +127,12 @@ affected if they use `ServerHandshake`, `ClientHandshake`, `QsshServer` or
    (`qsshd --generate-keys --host-key /etc/qssh/host_key`; the packaged
    unit does it on first start), and give its fingerprint to users through a
    channel you trust. Never answer "yes" to an unknown host key without
-   comparing the fingerprint. A `.deb` upgraded from 0.5.0 has a
-   qssh-keygen key at `/etc/qssh/host_key` that qsshd cannot load; the
-   0.6.0 unit moves it to `/etc/qssh/host_key.pre-0.6.0` and generates a
-   new key. On other installs, move such a file aside yourself first:
-   `qsshd --generate-keys` never overwrites an existing file.
+   comparing the fingerprint. If `/etc/qssh/host_key` holds a key
+   qsshd cannot load (for example one made with qssh-keygen), the 0.6.0 unit
+   moves it to `/etc/qssh/host_key.pre-0.6.0` and generates a new key. On
+   other installs, move such a file aside yourself first:
+   `qsshd --generate-keys` never overwrites an existing file. The 0.6.0 unit
+   was not run under systemd for this release.
 4. For unattended clients (qssh-node under a service manager has no
    terminal to ask on), add the server's line to `~/.qssh/known_hosts`
    before the first connection; qsshd prints it when it generates the key.
@@ -143,8 +146,11 @@ affected if they use `ServerHandshake`, `ClientHandshake`, `QsshServer` or
    names such as `user@domain` cannot log in.
 6. Docker: in 0.6.0 every login name must be a local account. The
    container entrypoint now creates a local account for each valid name in
-   `/etc/qssh/authorized_keys` at every start. If you use your own
-   entrypoint, create the accounts yourself.
+   `/etc/qssh/authorized_keys` at every start, and routes a key to an
+   account only on an exact name match. Per-user `authorized_keys` files
+   written by older entrypoints (which matched names as substrings) persist
+   on the `/home` volume: check them. If you use your own entrypoint, create
+   the accounts yourself.
 7. If a reachable qsshd 0.4.0 to 0.5.0 ran on a host, check that host for
    unexpected changes, and rotate passwords that were typed into qssh.
 

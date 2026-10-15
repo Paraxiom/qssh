@@ -31,9 +31,12 @@ affected versions and upgrade notes: [SECURITY-ADVISORY-0.6.0.md](SECURITY-ADVIS
 - Also fixed: login names are validated before they are used in a path;
   `known_hosts` entries on ports other than 22 now survive a reload and
   `*.example.com` no longer matches `evilexample.com`; the packaged
-  `qsshd.service` generates its host key with `qsshd --generate-keys` (it ran
-  `qssh-keygen`, whose key format qsshd rejects, so the service could not
-  start); `qsshd --generate-keys` never overwrites an existing key;
+  `qsshd.service` generates its host key with `qsshd --generate-keys`, run
+  outside the unit's `ProtectSystem=full` (the 0.5.0 unit ran `qssh-keygen`,
+  whose key format qsshd rejects, under `ProtectSystem=full`, which makes
+  `/etc` read-only, so it could not create a usable key and the service could
+  not start until an administrator made one by hand; found by reading the
+  unit, not by running it); `qsshd --generate-keys` never overwrites an existing key;
   `PqKeyExchange::clone` copies the key instead of generating a new one;
   agent-forwarding sockets live in a private per-request directory owned by
   the account; remote forwarding of ports below 1024 is refused for non-root
@@ -42,8 +45,9 @@ affected versions and upgrade notes: [SECURITY-ADVISORY-0.6.0.md](SECURITY-ADVIS
   the account's primary group, which other users can share (`staff` on
   macOS).
 - Packaging: the `qsshd.service` start-up step moves a file at
-  `/etc/qssh/host_key` that is not a qsshd key (the qssh-keygen key the
-  0.5.0 package wrote) to `host_key.pre-0.6.0`, then generates a key. The
+  `/etc/qssh/host_key` that qsshd cannot load (for example a key made with
+  qssh-keygen) to `host_key.pre-0.6.0`, then generates a key. The unit was
+  not run under systemd for this release. The
   Docker entrypoint creates a local account for each valid name in
   `/etc/qssh/authorized_keys` (0.6.0 refuses names that are not local
   accounts), gives the account its `.qssh` directory, and moves a host key
@@ -67,10 +71,11 @@ affected versions and upgrade notes: [SECURITY-ADVISORY-0.6.0.md](SECURITY-ADVIS
 - qsshd needs a persistent host key: create it once with
   `qsshd --generate-keys --host-key /etc/qssh/host_key` (the packaged unit
   does this on first start) and give its fingerprint to users out of band.
-  A `.deb` upgraded from 0.5.0 has a qssh-keygen key at that path, which
-  qsshd cannot load: the 0.6.0 unit moves it to `host_key.pre-0.6.0` and
-  generates a new key. For other installs, move the old file aside yourself,
-  then run `qsshd --generate-keys` (it never overwrites an existing file).
+  If `/etc/qssh/host_key` holds a key qsshd cannot load (for example one
+  made by hand with qssh-keygen to get the 0.5.0 service started), the 0.6.0
+  unit moves it to `host_key.pre-0.6.0` and generates a new key. For other
+  installs, move such a file aside yourself, then run
+  `qsshd --generate-keys` (it never overwrites an existing file).
 - Reissue user certificates. Certificates are now signed over their
   extensions in a fixed order; a 0.5.0 certificate with more than one
   extension (the default user extensions are several) was signed in hash
@@ -79,7 +84,13 @@ affected versions and upgrade notes: [SECURITY-ADVISORY-0.6.0.md](SECURITY-ADVIS
   `--trusted-user-ca-keys`.
 - Docker: login names in `/etc/qssh/authorized_keys` become local accounts
   in the container at each start (see above). Names that are not valid
-  login names are skipped.
+  login names are skipped, and so are existing system accounts other than
+  `root` (only accounts whose home is `/home/<name>` are provisioned, so a
+  key comment such as `x@bin` cannot change `/bin`). Keys are routed to an account only on an exact
+  name match (the old entrypoint matched substrings, so `bobby@host` also
+  went to `bob`). Per-user `authorized_keys` files written by older
+  entrypoints persist on the `/home` volume and are not rewritten: check
+  them, since sessions now run as the account.
 - Clients check the host key. `qssh` and `qscp` ask on the terminal the first
   time (`--strict-host-key-checking ask`, the default); `yes` refuses unknown
   hosts, `accept-new` pins them on first use. `QsshConfig` in the library

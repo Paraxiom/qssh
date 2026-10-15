@@ -12,13 +12,19 @@ EnvironmentFile=/etc/qssh/qsshd.env
 # how OpenSSH generates host keys on install). qsshd needs its own key format
 # (`qsshd --generate-keys`; a qssh-keygen key is refused) and never replaces an
 # existing key: clients pin it. The fingerprint is in the journal.
-# The 0.5.0 package left a qssh-keygen key at /etc/qssh/host_key, which qsshd
-# cannot load. A file there that does not start with the qsshd key magic
-# ("QSSH") is moved aside to host_key.pre-0.6.0 (never deleted, never
-# overwritten), so a new key is generated. No client pinned the old one:
-# clients before 0.6.0 checked no host key.
-ExecStartPre=/bin/sh -c 'if test -f /etc/qssh/host_key && ! head -c 4 /etc/qssh/host_key | grep -q "^QSSH"; then test -e /etc/qssh/host_key.pre-0.6.0 || mv /etc/qssh/host_key /etc/qssh/host_key.pre-0.6.0; fi'
-ExecStartPre=/bin/sh -c 'test -f /etc/qssh/host_key || /usr/bin/qsshd --generate-keys --host-key /etc/qssh/host_key --listen ${QSSHD_LISTEN}'
+# A file at /etc/qssh/host_key that qsshd cannot load (one that does not start
+# with the qsshd key magic "QSSH", for example a key made with qssh-keygen) is
+# moved aside to host_key.pre-0.6.0 (never deleted, never overwritten), so a
+# new key is generated. No client pinned such a key: clients before 0.6.0
+# checked no host key.
+# The "+" prefix runs these two steps outside ProtectSystem=full, which makes
+# /etc read-only to the unit's commands; qsshd itself still runs under it.
+# (The 0.5.0 unit lacked it, so its key step could not write /etc/qssh.)
+# Not run under systemd for 0.6.0: checked against systemd.service(5) ("+"
+# prefix: file system namespacing options are not applied) and by
+# running the shell commands by hand.
+ExecStartPre=+/bin/sh -c 'if test -f /etc/qssh/host_key && ! head -c 4 /etc/qssh/host_key | grep -q "^QSSH"; then test -e /etc/qssh/host_key.pre-0.6.0 || mv /etc/qssh/host_key /etc/qssh/host_key.pre-0.6.0; fi'
+ExecStartPre=+/bin/sh -c 'test -f /etc/qssh/host_key || /usr/bin/qsshd --generate-keys --host-key /etc/qssh/host_key --listen ${QSSHD_LISTEN}'
 
 ExecStart=/usr/bin/qsshd --listen ${QSSHD_LISTEN} --host-key /etc/qssh/host_key --authorized-keys /etc/qssh/authorized_keys $QSSHD_OPTS
 
