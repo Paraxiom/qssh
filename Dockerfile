@@ -67,7 +67,7 @@ RUN apt-get update && apt-get install -y \
     libgmp10 \
     && rm -rf /var/lib/apt/lists/*
 
-# Non-root user for runtime
+# Account for the bundled tools (qsshd itself runs as root; see below)
 RUN groupadd -r qssh && useradd -r -g qssh -d /home/qssh -s /bin/bash qssh && \
     mkdir -p /home/qssh/.qssh /etc/qssh /var/log/qssh && \
     chown -R qssh:qssh /home/qssh /var/log/qssh
@@ -86,7 +86,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 # Labels
 LABEL org.opencontainers.image.title="QSSH - Post-Quantum Secure Shell" \
-      org.opencontainers.image.description="SSH with NIST PQC (Falcon, SPHINCS+, ML-KEM), 909 Lean 4 formal proofs" \
+      org.opencontainers.image.description="Post-quantum secure shell (own protocol): ML-KEM-1024 key exchange, Falcon-512 host and user authentication" \
       org.opencontainers.image.vendor="Paraxiom Technologies Inc." \
       org.opencontainers.image.source="https://github.com/Paraxiom/qssh" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
@@ -96,6 +96,7 @@ EXPOSE 22222
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD bash -c 'echo > /dev/tcp/localhost/22222' 2>/dev/null || exit 1
 
-# Entrypoint runs as root to provision users, then drops to qssh for server
+# The entrypoint and qsshd run as root: qsshd switches to the account that
+# logged in for each session (0.6.0). Accounts are created from authorized_keys.
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["--listen", "0.0.0.0:22222", "--quantum-native"]

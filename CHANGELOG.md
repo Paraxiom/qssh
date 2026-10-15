@@ -37,7 +37,25 @@ affected versions and upgrade notes: [SECURITY-ADVISORY-0.6.0.md](SECURITY-ADVIS
   `PqKeyExchange::clone` copies the key instead of generating a new one;
   agent-forwarding sockets live in a private per-request directory owned by
   the account; remote forwarding of ports below 1024 is refused for non-root
-  accounts.
+  accounts; a root qsshd gives the session's terminal to the account with
+  group `tty` and mode 0620 (0600 where there is no `tty` group), never to
+  the account's primary group, which other users can share (`staff` on
+  macOS).
+- Packaging: the `qsshd.service` start-up step moves a file at
+  `/etc/qssh/host_key` that is not a qsshd key (the qssh-keygen key the
+  0.5.0 package wrote) to `host_key.pre-0.6.0`, then generates a key. The
+  Docker entrypoint creates a local account for each valid name in
+  `/etc/qssh/authorized_keys` (0.6.0 refuses names that are not local
+  accounts), gives the account its `.qssh` directory, and moves a host key
+  stub aside instead of overwriting the key file; its old test (a line
+  starting with `#`) could match inside a real binary key. The Docker
+  entrypoint was checked with `bash -n` only; it was not run in a container
+  for this release.
+- The published crate now contains only the code, tests, README, CHANGELOG,
+  SECURITY, this release's advisory, the licences, the systemd files and
+  `docs/PACKAGING.md`. The other design notes in `docs/` predate the
+  2026-10 review and overstate what was verified; they stay in the
+  repository and are not release documents.
 
 **Breaking changes. Upgrade both ends together.**
 
@@ -49,6 +67,19 @@ affected versions and upgrade notes: [SECURITY-ADVISORY-0.6.0.md](SECURITY-ADVIS
 - qsshd needs a persistent host key: create it once with
   `qsshd --generate-keys --host-key /etc/qssh/host_key` (the packaged unit
   does this on first start) and give its fingerprint to users out of band.
+  A `.deb` upgraded from 0.5.0 has a qssh-keygen key at that path, which
+  qsshd cannot load: the 0.6.0 unit moves it to `host_key.pre-0.6.0` and
+  generates a new key. For other installs, move the old file aside yourself,
+  then run `qsshd --generate-keys` (it never overwrites an existing file).
+- Reissue user certificates. Certificates are now signed over their
+  extensions in a fixed order; a 0.5.0 certificate with more than one
+  extension (the default user extensions are several) was signed in hash
+  map order and will usually fail verification. Since 0.5.0 also accepted
+  certificates from any CA, reissue them all from a CA you list with
+  `--trusted-user-ca-keys`.
+- Docker: login names in `/etc/qssh/authorized_keys` become local accounts
+  in the container at each start (see above). Names that are not valid
+  login names are skipped.
 - Clients check the host key. `qssh` and `qscp` ask on the terminal the first
   time (`--strict-host-key-checking ask`, the default); `yes` refuses unknown
   hosts, `accept-new` pins them on first use. `QsshConfig` in the library

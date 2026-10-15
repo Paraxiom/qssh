@@ -30,11 +30,20 @@
 
 ### Basic Connectivity
 ```bash
-# Start server on droplet
-QSSH_AUTH_PATH=/tmp/qssh_auth ./target/release/qsshd --listen 0.0.0.0:4242
+# Since 0.6.0 every login name must be a local account on the server, and
+# only a qsshd running as root can serve accounts other than its own.
+# QSSH_AUTH_PATH=<dir> reads keys from <dir>/<user>/.qssh/authorized_keys
+# instead of the account's home; <user> must still be a local account.
 
-# Connect from client
-./target/release/qssh -p 4242 root@<your-server-ip>
+# Once: create the persistent host key (note the fingerprint it prints)
+sudo ./target/release/qsshd --generate-keys --host-key /etc/qssh/host_key --listen 0.0.0.0:4242
+
+# Start server on droplet (as root; sessions run as the account that logs in)
+sudo QSSH_AUTH_PATH=/tmp/qssh_auth ./target/release/qsshd --listen 0.0.0.0:4242 --host-key /etc/qssh/host_key
+
+# Connect from client as an existing local account; compare the host key
+# fingerprint shown on first connection with the one qsshd printed
+./target/release/qssh -p 4242 <local-user>@<your-server-ip>
 ```
 
 ### Feature Tests

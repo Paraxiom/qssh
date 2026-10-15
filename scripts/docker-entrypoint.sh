@@ -2,15 +2,26 @@
 set -e
 
 # QSSH Docker entrypoint
-# Provisions user home directories from /etc/qssh/authorized_keys
-# and generates host keys if missing, then starts qsshd.
+# Provisions local accounts and their home directories from
+# /etc/qssh/authorized_keys, generates the host key if missing, then starts
+# qsshd as root (it switches to the account for each session).
 
 KEYS_FILE="/etc/qssh/authorized_keys"
 HOST_KEY="/etc/qssh/host_key"
 
-# Generate host keys if they don't exist or are empty stubs
-if [ ! -f "$HOST_KEY" ] || [ ! -s "$HOST_KEY" ] || grep -q "^#" "$HOST_KEY" 2>/dev/null; then
-    echo "Generating host keys..."
+# Host key. qsshd key files start with the magic "QSSH". A file that does
+# not (an empty or commented stub, or a key made by qssh-keygen) cannot be
+# loaded: move it aside, never delete it, then generate a key. An existing
+# qsshd key is kept: clients pin it. (Before 0.6.0 this test grepped for a
+# line starting with "#", which can match inside a binary key and replaced
+# a real key; `qsshd --generate-keys` no longer overwrites anything.)
+if [ -f "$HOST_KEY" ] && [ "$(head -c 4 "$HOST_KEY")" != "QSSH" ]; then
+    stub="$HOST_KEY.not-a-qsshd-key.$(date +%Y%m%d%H%M%S)"
+    echo "$HOST_KEY is not a qsshd host key; moving it to $stub"
+    mv "$HOST_KEY" "$stub"
+fi
+if [ ! -f "$HOST_KEY" ]; then
+    echo "Generating host key..."
     /usr/local/bin/qsshd --generate-keys --host-key "$HOST_KEY"
 fi
 
@@ -40,8 +51,22 @@ if [ -f "$KEYS_FILE" ]; then
             continue
         fi
 
-        # Create home directory structure
-        user_home="/home/$username"
+        # qsshd 0.6.0 accepts only local accounts with names made of
+        # [A-Za-z0-9._-], not starting with "-" or ".". Skip anything else.
+        if ! [[ "$username" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$ ]]; then
+            echo "Skipping invalid login name: $username"
+            continue
+        fi
+
+        # The account must exist in the user database, or qsshd 0.6.0
+        # refuses the login. /etc/passwd is not on a volume, so this runs on
+        # every container start; the home directory under /home is kept.
+        if ! id -u "$username" >/dev/null 2>&1; then
+            echo "Creating account: $username"
+            useradd -M -d "/home/$username" -s /bin/bash "$username"
+        fi
+        user_home=$(getent passwd "$username" | cut -d: -f6)
+        user_group=$(id -gn "$username")
         user_qssh="$user_home/.qssh"
 
         if [ ! -d "$user_qssh" ]; then
@@ -56,6 +81,13 @@ if [ -f "$KEYS_FILE" ]; then
             # Extract all keys for this user
             grep -E "(^qssh-.*${username}|^${username}[[:space:]])" "$KEYS_FILE" > "$user_keys" 2>/dev/null || true
         fi
+
+        # Sessions run as the account, so its files must belong to it. The
+        # uid can change when the container is recreated: fix it each start.
+        chown "$username:$user_group" "$user_home"
+        chown -R "$username:$user_group" "$user_qssh"
+        chmod 700 "$user_qssh"
+        chmod 600 "$user_keys"
 
     done < "$KEYS_FILE"
     echo "User provisioning complete."

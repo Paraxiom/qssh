@@ -255,7 +255,14 @@ async fn async_main(args: Args) {
         }
         Err(e) => {
             log::error!("Failed to load host key from {:?}: {}", args.host_key, e);
-            log::error!("Delete the file and restart to regenerate, or run: qsshd --generate-keys");
+            log::error!(
+                "This is not a qsshd host key. A key made by qssh-keygen, or left at \
+                 /etc/qssh/host_key by the 0.5.0 package, is refused. Move the file aside \
+                 (e.g. `mv {0} {0}.pre-0.6.0`), then run `qsshd --generate-keys --host-key {0}` \
+                 (the packaged service does this on start when the file is absent). \
+                 --generate-keys never overwrites an existing file.",
+                args.host_key.display()
+            );
             process::exit(1);
         }
     }

@@ -125,15 +125,27 @@ affected if they use `ServerHandshake`, `ClientHandshake`, `QsshServer` or
    (`qsshd --generate-keys --host-key /etc/qssh/host_key`; the packaged
    unit does it on first start), and give its fingerprint to users through a
    channel you trust. Never answer "yes" to an unknown host key without
-   comparing the fingerprint.
+   comparing the fingerprint. A `.deb` upgraded from 0.5.0 has a
+   qssh-keygen key at `/etc/qssh/host_key` that qsshd cannot load; the
+   0.6.0 unit moves it to `/etc/qssh/host_key.pre-0.6.0` and generates a
+   new key. On other installs, move such a file aside yourself first:
+   `qsshd --generate-keys` never overwrites an existing file.
 4. For unattended clients (qssh-node under a service manager has no
    terminal to ask on), add the server's line to `~/.qssh/known_hosts`
    before the first connection; qsshd prints it when it generates the key.
 5. If you use certificate login, list your CA keys with
-   `--trusted-user-ca-keys`.
+   `--trusted-user-ca-keys` and reissue every user certificate from them.
+   Certificates issued before 0.6.0 may come from a CA you do not control
+   (issue 1), and those with more than one extension (the default for user
+   certificates) were signed over the extensions in an unspecified order and
+   will usually fail verification in 0.6.0.
    Login names are now restricted to `[A-Za-z0-9._-]`: qualified directory
    names such as `user@domain` cannot log in.
-6. If a reachable qsshd 0.4.0 to 0.5.0 ran on a host, check that host for
+6. Docker: in 0.6.0 every login name must be a local account. The
+   container entrypoint now creates a local account for each valid name in
+   `/etc/qssh/authorized_keys` at every start. If you use your own
+   entrypoint, create the accounts yourself.
+7. If a reachable qsshd 0.4.0 to 0.5.0 ran on a host, check that host for
    unexpected changes, and rotate passwords that were typed into qssh.
 
 Whether the 0.5.0 and earlier crates are yanked from crates.io is decided
@@ -157,6 +169,8 @@ separately and will be announced in SECURITY.md.
   `authorized_keys`.
 - The change of identity from root to another account in the child process
   needs root; its test is marked ignored and was not run for this release.
+  The same holds for giving the terminal to the account (group `tty`, mode
+  0620); only the lookup of the `tty` group was tested.
 - Interoperability between 0.5.0 and 0.6.0 binaries was checked locally in
   both directions (both refuse).
 
