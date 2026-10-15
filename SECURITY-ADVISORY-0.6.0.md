@@ -131,6 +131,8 @@ affected if they use `ServerHandshake`, `ClientHandshake`, `QsshServer` or
    before the first connection; qsshd prints it when it generates the key.
 5. If you use certificate login, list your CA keys with
    `--trusted-user-ca-keys`.
+   Login names are now restricted to `[A-Za-z0-9._-]`: qualified directory
+   names such as `user@domain` cannot log in.
 6. If a reachable qsshd 0.4.0 to 0.5.0 ran on a host, check that host for
    unexpected changes, and rotate passwords that were typed into qssh.
 

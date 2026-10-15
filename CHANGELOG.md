@@ -60,6 +60,10 @@ affected versions and upgrade notes: [SECURITY-ADVISORY-0.6.0.md](SECURITY-ADVIS
   certificate or password; it stops with an error.
 - qsshd started by an ordinary user serves only that user. SFTP from a root
   qsshd works only for `root` logins.
+- Login names must be 1 to 64 characters from `[A-Za-z0-9._-]` (a trailing
+  `$` is allowed), not starting with `-` or `.`, and must be local accounts.
+  Qualified directory names such as `user@domain` or `DOMAIN\user` (sssd,
+  winbind) can no longer log in.
 - Library API: `ServerHelloMessage` and `KeyExchangeMessage` lost their
   FalconSignedShares fields; `Message::HostAuth` is new; `QsshConfig` has
   `strict_host_key_checking` and `known_hosts_file`;
