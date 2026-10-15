@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.6.0 (2026-10-15), security release, protocol 0.3
+
+Fixes four security defects found in 0.5.0 and earlier by a source review
+made for a cryptography bill of materials (CBOM) on 2026-10-14. Details,
+affected versions and upgrade notes: [SECURITY-ADVISORY-0.6.0.md](SECURITY-ADVISORY-0.6.0.md).
+
+- **Certificate login trusted any certificate authority** (critical,
+  0.4.0 to 0.5.0). qsshd now accepts user certificates only from CA keys the
+  administrator lists with `--trusted-user-ca-keys`; without it, certificate
+  login is off. The CA signature is checked against the configured key, an
+  empty principal list matches nobody, and certificate extensions are
+  serialized in a fixed order so a certificate verifies after a round trip.
+  (`4726056`)
+- **The server was never authenticated** (high, every release up to 0.5.0).
+  qsshd now signs the session, which hashes the whole handshake transcript
+  and the ML-KEM shared secret, with its persistent Falcon-512 host key; the
+  client verifies the signature and checks the key against
+  `~/.qssh/known_hosts` before it sends a password or a signature. A changed
+  or revoked host key is always refused. User signatures are bound to the
+  session and the login name. (`4242042`)
+- **Sessions ran with the daemon's identity** (high, every release up to
+  0.5.0). Only local accounts can log in; shells and commands run with the
+  account's uid, gid and groups; a qsshd that is not root serves only its own
+  account. SFTP runs inside qsshd and is therefore refused by a root qsshd
+  for accounts other than root. (`e54e6d2`)
+- **Downgrade to `FalconSignedShares`** (medium, 0.4.2 to 0.5.0). Neither
+  side offers, selects or accepts it any more, the server has no fallback,
+  and the negotiation is covered by the host signature. (`2a3ecca`)
+- Also fixed: login names are validated before they are used in a path;
+  `known_hosts` entries on ports other than 22 now survive a reload and
+  `*.example.com` no longer matches `evilexample.com`; the packaged
+  `qsshd.service` generates its host key with `qsshd --generate-keys` (it ran
+  `qssh-keygen`, whose key format qsshd rejects, so the service could not
+  start); `qsshd --generate-keys` never overwrites an existing key;
+  `PqKeyExchange::clone` copies the key instead of generating a new one;
+  agent-forwarding sockets live in a private per-request directory owned by
+  the account; remote forwarding of ports below 1024 is refused for non-root
+  accounts.
+
+**Breaking changes. Upgrade both ends together.**
+
+- Protocol 0.3. A 0.6.0 qsshd refuses 0.5.x clients at the version check
+  (server log: "protocol 0.2 is not supported"; the 0.5.x client reports
+  "Expected ServerHello"). A 0.6.0 client cannot read a 0.5.x server's hello
+  and stops with "Deserialization failed". Neither falls back; both checked
+  locally with the 0.5.0 and 0.6.0 binaries.
+- qsshd needs a persistent host key: create it once with
+  `qsshd --generate-keys --host-key /etc/qssh/host_key` (the packaged unit
+  does this on first start) and give its fingerprint to users out of band.
+- Clients check the host key. `qssh` and `qscp` ask on the terminal the first
+  time (`--strict-host-key-checking ask`, the default); `yes` refuses unknown
+  hosts, `accept-new` pins them on first use. `QsshConfig` in the library
+  defaults to `Strict`. **qssh-node run as a service has no terminal**, so its
+  first connection to a node is refused: provision `~/.qssh/known_hosts`
+  first (qsshd prints the line to add) or set `StrictHostKeyChecking
+  accept-new` for that host in `~/.qssh/config`.
+- The client no longer logs in with a throwaway key when it has no identity,
+  certificate or password; it stops with an error.
+- qsshd started by an ordinary user serves only that user. SFTP from a root
+  qsshd works only for `root` logins.
+- Library API: `ServerHelloMessage` and `KeyExchangeMessage` lost their
+  FalconSignedShares fields; `Message::HostAuth` is new; `QsshConfig` has
+  `strict_host_key_checking` and `known_hosts_file`;
+  `ServerHandshake::new` takes `impl Into<Arc<PqKeyExchange>>`.
+
+Tests: new regression tests in `tests/cert_auth.rs`, `tests/kex_downgrade.rs`,
+`tests/host_key_pinning.rs` and `tests/session_identity.rs`. Adapted to the
+0.5.0 API, the host key, relay, session identity and login-name tests fail
+on 0.5.0. The switch from root to another account in the child process needs
+root to run and was not exercised (`account::tests`, ignored by default).
+No external audit; the handshake is not formally modelled.
+
 ## 0.5.0 (2026-09-14), protocol 0.2: the in-band rekey rewritten
 
 Fixes the July 2026 rekey desync (busy forward tunnels dying with

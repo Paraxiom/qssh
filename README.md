@@ -2,13 +2,27 @@
 
 **A post-quantum secure shell in pure Rust, with its own protocol.**
 
-qssh is a secure shell, file copy and key agent written from scratch in pure
-Rust around post-quantum primitives: ML-KEM-1024 key exchange, Falcon and
-SPHINCS+ authentication. It replaces the SSH toolchain when both ends run
-qssh: it speaks its own protocol by design, shares no code with OpenSSH or
-OpenSSL, and does not interoperate with OpenSSH peers.
+qssh is a secure shell, file copy and key agent written from scratch in
+Rust around post-quantum primitives: ML-KEM-1024 key exchange and Falcon-512
+authentication of both the server and the user. It replaces the SSH
+toolchain when both ends run qssh: it speaks its own protocol by design,
+shares no code with OpenSSH or OpenSSL, and does not interoperate with
+OpenSSH peers.
 
 ---
+
+## Security notice (2026-10-15): upgrade to 0.6.0
+
+**qssh 0.5.0 and earlier have critical security defects.** Certificate login
+(0.4.0 to 0.5.0) accepted certificates from any certificate authority, so
+anyone who could reach qsshd could log in under any name; no release before
+0.6.0 authenticated the server, so an attacker on the path could pose as
+it; and every session ran with the daemon's identity, root in the packaged
+service. 0.6.0 (protocol 0.3) fixes these and removes a key exchange
+downgrade. It does not interoperate with 0.5.x: upgrade servers and clients
+together, create the server's host key, and pin it on clients. Details:
+[SECURITY-ADVISORY-0.6.0.md](SECURITY-ADVISORY-0.6.0.md),
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Security notice (2026-09-13)
 
@@ -35,13 +49,14 @@ key switch and a single reader; both ends must run 0.5.0.
 
 | Capability | Detail |
 |---|---|
-| **Key exchange** | ML-KEM-1024 (NIST FIPS 203) |
-| **Authentication** | Falcon-1024, SPHINCS+-256s |
-| **Encryption** | AES-256-GCM, ChaCha20-Poly1305 |
-| **Tests** | 164 automated tests in the library crate, all run in CI |
+| **Key exchange** | ML-KEM-1024 (NIST FIPS 203); ML-KEM-768 as the only fallback |
+| **Server authentication** | Persistent Falcon-512 host key (FN-DSA, pre-standard `fn-dsa` crate) signing the handshake transcript; pinned in `~/.qssh/known_hosts` (since 0.6.0) |
+| **User authentication** | Falcon-512 keys, and Falcon-512-signed certificates from CA keys the server lists |
+| **Encryption** | AES-256-GCM, one key per direction |
+| **Tests** | Library unit tests and integration tests (`cargo test`), run in CI |
 | **Lean 4** | 71 lemmas on parameter and structural conformance, zero sorries, Mathlib v4.27.0. Not proofs of protocol security. |
 | **Patents** | None. Patent-free by design. |
-| **Dependencies** | Pure Rust. No OpenSSH fork, no C bindings. |
+| **Dependencies** | Rust code, no OpenSSH fork. Not zero C: the `zstd` and `lz4` crates compile C code that is linked into the binaries. |
 | **Other harnesses** | Kani and Verus harnesses exist in `kani-proofs/` and `verus-proofs/`; they are not run in CI and no claim rests on them. |
 
 ## Where qssh Stands
@@ -50,13 +65,14 @@ OpenSSH ships a hybrid post-quantum key exchange by default: `sntrup761x25519`
 since 9.0 (2022) and `mlkem768x25519` since 10.0 (2025). qssh differs from it
 in three ways:
 
-- **Post-quantum authentication.** Falcon-1024 and SPHINCS+ host and user
-  keys, which OpenSSH does not ship yet.
-- **A single pure Rust codebase.** No OpenSSH or OpenSSL code, no C bindings,
-  no GSSAPI. Vulnerability classes that live in those code paths (for example
-  the OpenSSH GSSAPI pre-authentication crash CVE-2026-3497) do not exist here
-  by construction. That says nothing about qssh's own bugs: see the notice
-  above for the one we found and fixed.
+- **Post-quantum authentication.** Falcon-512 host and user keys, which
+  OpenSSH does not ship yet. (Before 0.6.0 the host key was not used: see
+  the notice above.)
+- **A single Rust codebase.** No OpenSSH or OpenSSL code and no GSSAPI.
+  Vulnerability classes that live in those code paths (for example the
+  OpenSSH GSSAPI pre-authentication crash CVE-2026-3497) do not exist here by
+  construction. That says nothing about qssh's own bugs: see the notices
+  above for the ones we found and fixed.
 - **Its own protocol, by design.** Both ends run qssh. There is no
   interoperability with OpenSSH peers and none was ever intended.
 
@@ -69,7 +85,7 @@ What qssh does not have yet is an external security audit.
 | Parameter and structure conformance (key and ciphertext sizes, framing, encodings) | 71 Lean 4 lemmas, `lake build` reproduces them with zero sorries |
 | Panic freedom, functional correctness | Kani and Verus harnesses in the repository; not run in CI; unverified as of this release |
 | In-band rekey | Regression-tested under full-duplex load with rotations from both sides (`tests/rekey_transport.rs`); not formally modelled. |
-| Protocol security (handshake, key derivation) | Not verified. No symbolic or computational model of the qssh handshake exists. The July 2026 default key exchange bug was found by inspection, not by a proof. |
+| Protocol security (handshake, key derivation) | Not verified. No symbolic or computational model of the qssh handshake exists. The July 2026 default key exchange bug and the October 2026 authentication defects were found by inspection, not by a proof. The Lean and Verus KDF lemmas describe the protocol 0.2 salt (client and server randoms); the protocol 0.3 handshake salts with the session ID instead, and those lemmas were not updated or re-run for 0.6.0. |
 
 The Lean development is on Zenodo: [DOI 10.5281/zenodo.18663125](https://doi.org/10.5281/zenodo.18663125)
 
@@ -116,7 +132,12 @@ plus a systemd service for `qsshd`:
 ```bash
 sudoedit /etc/qssh/qsshd.env     # set listen address / port
 sudo systemctl start qsshd       # generates a Falcon-512 host key on first start
+journalctl -u qsshd | grep -A4 fingerprint   # give this to your users
 ```
+
+Clients check the server's host key against `~/.qssh/known_hosts`. On the
+first connection `qssh` shows the fingerprint and asks; compare it with the
+one the administrator gave you. A changed host key is always refused.
 
 ### Standalone `.deb`
 
@@ -149,7 +170,7 @@ opens when you knock.
 ```bibtex
 @misc{cormier2025qssh,
   author    = {Cormier, Sylvain},
-  title     = {qssh: Post-Quantum SSH with 3-Tier Formal Verification},
+  title     = {qssh: a post-quantum secure shell in Rust},
   year      = {2025},
   publisher = {Paraxiom Technologies Inc.},
   url       = {https://github.com/Paraxiom/qssh}

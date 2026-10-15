@@ -55,14 +55,27 @@ systemctl status qsshd
 journalctl -u qsshd -f
 ```
 
-The unit's `ExecStartPre` auto-creates `/etc/qssh/host_key` (Falcon-512) on the
-first start if it does not already exist — analogous to OpenSSH host-key
-generation. Add client public keys to `/etc/qssh/authorized_keys`.
+The unit's `ExecStartPre` runs `qsshd --generate-keys` on the first start if
+`/etc/qssh/host_key` does not exist yet, analogous to OpenSSH host-key
+generation. Since 0.6.0 this key is the server's identity: every handshake is
+signed with it and clients pin it in `~/.qssh/known_hosts`. The fingerprint is
+printed in the journal (`journalctl -u qsshd`) and in `/etc/qssh/host_key.pub`;
+give it to users out of band. `qsshd --generate-keys` never replaces an
+existing key.
+
+User keys go in each account's `~/.qssh/authorized_keys` (then
+`~/.ssh/authorized_keys`), under the home directory the user database gives.
+`/etc/qssh/authorized_keys` (`--authorized-keys`) is read but not used for
+logins (known limitation).
 
 ## Notes
 
-- The daemon runs as **root** (like `sshd`) because it spawns login sessions for
-  other users; `DynamicUser`/`ProtectHome` are intentionally not set.
+- The daemon runs as **root** (like `sshd`) because it starts sessions for
+  other users; `DynamicUser`/`ProtectHome` are intentionally not set. Since
+  0.6.0 each shell and command runs with the uid, gid and groups of the account
+  that logged in, and only local accounts can log in. SFTP runs inside qsshd,
+  so a root qsshd serves SFTP (and `qscp`) only to `root` logins; other
+  accounts get a refusal.
 - `qsshd.config` and `qsshd.env` are registered as **conffiles**, so your edits
   survive package upgrades.
 - To produce an `.rpm` as well, add `cargo-generate-rpm` and a
