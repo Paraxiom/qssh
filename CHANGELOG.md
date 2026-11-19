@@ -25,6 +25,11 @@ affected versions and upgrade notes: [SECURITY-ADVISORY-0.6.0.md](SECURITY-ADVIS
   account's uid, gid and groups; a qsshd that is not root serves only its own
   account. SFTP runs inside qsshd and is therefore refused by a root qsshd
   for accounts other than root. (`e54e6d2`)
+- **ML-KEM moved to ml-kem 0.3.3, through `paraxiom-pqc` 0.2.1** (added
+  2026-11-19). The 0.2.x line that 0.5.0 used indexes a table with secret
+  values when it samples noise, a timing side channel fixed upstream in
+  0.3.3. Sizes on the wire are unchanged. A decapsulation key is now held as
+  its 64-byte seed.
 - **Downgrade to `FalconSignedShares`** (medium, 0.4.2 to 0.5.0). Neither
   side offers, selects or accepts it any more, the server has no fallback,
   and the negotiation is covered by the host signature. (`2a3ecca`)

@@ -39,7 +39,9 @@ slh-dsa = "0.0.3"
 signature = "2"
 
 # ML-KEM (FIPS 203) - replaces vulnerable Kyber
-ml-kem = "0.2"
+# ML-KEM through paraxiom-pqc, which pins ml-kem 0.3.3 (the fix of the
+# secret-dependent table lookup in CBD sampling that 0.2.x and 0.3.0-rc.0 have).
+paraxiom-pqc = { version = "0.2.1", default-features = false }
 kem = "0.3.0-pre.0"
 
 # Classical crypto for hybrid mode (optional)

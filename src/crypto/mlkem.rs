@@ -11,18 +11,22 @@
 //! ## Constants
 //! - ML-KEM-768: EK=1184, DK=2400, CT=1088, SS=32 bytes
 //! - ML-KEM-1024: EK=1568, DK=3168, CT=1568, SS=32 bytes
+//!
+//! The implementation is `paraxiom-pqc` (ml-kem 0.3.3). A decapsulation key
+//! is held as its 64-byte seed and cleared from memory when dropped.
 
 use crate::{QsshError, Result};
-use kem::{Decapsulate, Encapsulate};
-use ml_kem::{EncodedSizeUser, KemCore, MlKem768, MlKem1024};
-use ml_kem::kem::{DecapsulationKey, EncapsulationKey};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use paraxiom_pqc::kem::{self, Ciphertext, DecapsulationKey, EncapsulationKey, KemAlgorithm};
+
+/// Size of a decapsulation key as this module holds it: the FIPS 203 seed.
+pub const SEED_SIZE: usize = 64;
 
 /// ML-KEM-768 constants (NIST Level 3)
 pub mod mlkem768 {
     /// Encapsulation key (public key) size in bytes
     pub const EK_SIZE: usize = 1184;
-    /// Decapsulation key (secret key) size in bytes
+    /// Expanded decapsulation key size in bytes (FIPS 203). The key is held
+    /// as its 64-byte seed, see [`super::SEED_SIZE`].
     pub const DK_SIZE: usize = 2400;
     /// Ciphertext size in bytes
     pub const CT_SIZE: usize = 1088;
@@ -34,7 +38,8 @@ pub mod mlkem768 {
 pub mod mlkem1024 {
     /// Encapsulation key (public key) size in bytes
     pub const EK_SIZE: usize = 1568;
-    /// Decapsulation key (secret key) size in bytes
+    /// Expanded decapsulation key size in bytes (FIPS 203). The key is held
+    /// as its 64-byte seed, see [`super::SEED_SIZE`].
     pub const DK_SIZE: usize = 3168;
     /// Ciphertext size in bytes
     pub const CT_SIZE: usize = 1568;
@@ -43,25 +48,28 @@ pub mod mlkem1024 {
 }
 
 /// ML-KEM-768 keypair for key exchange
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MlKem768KeyPair {
-    /// Decapsulation key (secret, kept private)
-    dk_bytes: Vec<u8>,
+    /// Decapsulation key (secret): the 64-byte FIPS 203 seed, cleared on drop
+    dk: DecapsulationKey,
     /// Encapsulation key (public, shared with peer)
-    #[zeroize(skip)]
     ek_bytes: Vec<u8>,
+}
+
+impl Clone for MlKem768KeyPair {
+    fn clone(&self) -> Self {
+        Self {
+            dk: DecapsulationKey { algorithm: self.dk.algorithm, bytes: self.dk.bytes.clone() },
+            ek_bytes: self.ek_bytes.clone(),
+        }
+    }
 }
 
 impl MlKem768KeyPair {
     /// Generate a new ML-KEM-768 keypair
     pub fn generate() -> Result<Self> {
-        let mut rng = rand::thread_rng();
-        let (dk, ek) = MlKem768::generate(&mut rng);
-
-        let ek_bytes = EncodedSizeUser::as_bytes(&ek).to_vec();
-        let dk_bytes = EncodedSizeUser::as_bytes(&dk).to_vec();
-
-        Ok(Self { dk_bytes, ek_bytes })
+        let pair = kem::keypair(KemAlgorithm::MlKem768)
+            .map_err(|e| QsshError::Crypto(format!("ML-KEM-768 key generation failed: {e}")))?;
+        Ok(Self { ek_bytes: pair.ek.bytes.clone(), dk: pair.dk })
     }
 
     /// Get the encapsulation key (public key) bytes
@@ -69,9 +77,9 @@ impl MlKem768KeyPair {
         &self.ek_bytes
     }
 
-    /// Get the decapsulation key (secret key) bytes
+    /// Get the decapsulation key as its 64-byte seed
     pub fn decapsulation_key(&self) -> &[u8] {
-        &self.dk_bytes
+        &self.dk.bytes
     }
 
     /// Decapsulate a ciphertext to recover the shared secret
@@ -83,48 +91,36 @@ impl MlKem768KeyPair {
                 ciphertext.len()
             )));
         }
-
-        // Parse the decapsulation key
-        let dk_array: ml_kem::Encoded<DecapsulationKey<ml_kem::MlKem768Params>> =
-            self.dk_bytes.as_slice().try_into().map_err(|_| {
-                QsshError::Crypto("Invalid ML-KEM-768 decapsulation key".into())
-            })?;
-        let dk = DecapsulationKey::<ml_kem::MlKem768Params>::from_bytes(&dk_array);
-
-        // Parse the ciphertext
-        let ct_array: [u8; mlkem768::CT_SIZE] = ciphertext.try_into()
-            .map_err(|_| QsshError::Crypto("Invalid ML-KEM-768 ciphertext size".into()))?;
-        let ct = ml_kem::array::Array::from(ct_array);
-
-        // Decapsulate
-        let ss = dk.decapsulate(&ct).map_err(|_| {
-            QsshError::Crypto("ML-KEM-768 decapsulation failed".into())
-        })?;
-
-        Ok(ss.as_slice().to_vec())
+        let ct = Ciphertext { algorithm: KemAlgorithm::MlKem768, bytes: ciphertext.to_vec() };
+        let ss = kem::decapsulate(&self.dk, &ct)
+            .map_err(|_| QsshError::Crypto("ML-KEM-768 decapsulation failed".into()))?;
+        Ok(ss.bytes.clone())
     }
 }
 
-/// ML-KEM-1024 keypair for key exchange (higher security level)
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+/// ML-KEM-1024 keypair for key exchange
 pub struct MlKem1024KeyPair {
-    /// Decapsulation key (secret, kept private)
-    dk_bytes: Vec<u8>,
+    /// Decapsulation key (secret): the 64-byte FIPS 203 seed, cleared on drop
+    dk: DecapsulationKey,
     /// Encapsulation key (public, shared with peer)
-    #[zeroize(skip)]
     ek_bytes: Vec<u8>,
+}
+
+impl Clone for MlKem1024KeyPair {
+    fn clone(&self) -> Self {
+        Self {
+            dk: DecapsulationKey { algorithm: self.dk.algorithm, bytes: self.dk.bytes.clone() },
+            ek_bytes: self.ek_bytes.clone(),
+        }
+    }
 }
 
 impl MlKem1024KeyPair {
     /// Generate a new ML-KEM-1024 keypair
     pub fn generate() -> Result<Self> {
-        let mut rng = rand::thread_rng();
-        let (dk, ek) = MlKem1024::generate(&mut rng);
-
-        let ek_bytes = EncodedSizeUser::as_bytes(&ek).to_vec();
-        let dk_bytes = EncodedSizeUser::as_bytes(&dk).to_vec();
-
-        Ok(Self { dk_bytes, ek_bytes })
+        let pair = kem::keypair(KemAlgorithm::MlKem1024)
+            .map_err(|e| QsshError::Crypto(format!("ML-KEM-1024 key generation failed: {e}")))?;
+        Ok(Self { ek_bytes: pair.ek.bytes.clone(), dk: pair.dk })
     }
 
     /// Get the encapsulation key (public key) bytes
@@ -132,9 +128,9 @@ impl MlKem1024KeyPair {
         &self.ek_bytes
     }
 
-    /// Get the decapsulation key (secret key) bytes
+    /// Get the decapsulation key as its 64-byte seed
     pub fn decapsulation_key(&self) -> &[u8] {
-        &self.dk_bytes
+        &self.dk.bytes
     }
 
     /// Decapsulate a ciphertext to recover the shared secret
@@ -146,25 +142,10 @@ impl MlKem1024KeyPair {
                 ciphertext.len()
             )));
         }
-
-        // Parse the decapsulation key
-        let dk_array: ml_kem::Encoded<DecapsulationKey<ml_kem::MlKem1024Params>> =
-            self.dk_bytes.as_slice().try_into().map_err(|_| {
-                QsshError::Crypto("Invalid ML-KEM-1024 decapsulation key".into())
-            })?;
-        let dk = DecapsulationKey::<ml_kem::MlKem1024Params>::from_bytes(&dk_array);
-
-        // Parse the ciphertext
-        let ct_array: [u8; mlkem1024::CT_SIZE] = ciphertext.try_into()
-            .map_err(|_| QsshError::Crypto("Invalid ML-KEM-1024 ciphertext size".into()))?;
-        let ct = ml_kem::array::Array::from(ct_array);
-
-        // Decapsulate
-        let ss = dk.decapsulate(&ct).map_err(|_| {
-            QsshError::Crypto("ML-KEM-1024 decapsulation failed".into())
-        })?;
-
-        Ok(ss.as_slice().to_vec())
+        let ct = Ciphertext { algorithm: KemAlgorithm::MlKem1024, bytes: ciphertext.to_vec() };
+        let ss = kem::decapsulate(&self.dk, &ct)
+            .map_err(|_| QsshError::Crypto("ML-KEM-1024 decapsulation failed".into()))?;
+        Ok(ss.bytes.clone())
     }
 }
 
@@ -179,22 +160,10 @@ pub fn mlkem768_encapsulate(ek_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
             ek_bytes.len()
         )));
     }
-
-    let mut rng = rand::thread_rng();
-
-    // Parse the encapsulation key
-    let ek_array: ml_kem::Encoded<EncapsulationKey<ml_kem::MlKem768Params>> =
-        ek_bytes.try_into().map_err(|_| {
-            QsshError::Crypto("Invalid ML-KEM-768 encapsulation key".into())
-        })?;
-    let ek = EncapsulationKey::<ml_kem::MlKem768Params>::from_bytes(&ek_array);
-
-    // Encapsulate
-    let (ct, ss) = ek.encapsulate(&mut rng).map_err(|_| {
-        QsshError::Crypto("ML-KEM-768 encapsulation failed".into())
-    })?;
-
-    Ok((ss.as_slice().to_vec(), ct.as_slice().to_vec()))
+    let ek = EncapsulationKey { algorithm: KemAlgorithm::MlKem768, bytes: ek_bytes.to_vec() };
+    let (ct, ss) = kem::encapsulate(&ek)
+        .map_err(|_| QsshError::Crypto("ML-KEM-768 encapsulation failed".into()))?;
+    Ok((ss.bytes.clone(), ct.bytes.clone()))
 }
 
 /// Encapsulate against an ML-KEM-1024 encapsulation key
@@ -208,22 +177,10 @@ pub fn mlkem1024_encapsulate(ek_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
             ek_bytes.len()
         )));
     }
-
-    let mut rng = rand::thread_rng();
-
-    // Parse the encapsulation key
-    let ek_array: ml_kem::Encoded<EncapsulationKey<ml_kem::MlKem1024Params>> =
-        ek_bytes.try_into().map_err(|_| {
-            QsshError::Crypto("Invalid ML-KEM-1024 encapsulation key".into())
-        })?;
-    let ek = EncapsulationKey::<ml_kem::MlKem1024Params>::from_bytes(&ek_array);
-
-    // Encapsulate
-    let (ct, ss) = ek.encapsulate(&mut rng).map_err(|_| {
-        QsshError::Crypto("ML-KEM-1024 encapsulation failed".into())
-    })?;
-
-    Ok((ss.as_slice().to_vec(), ct.as_slice().to_vec()))
+    let ek = EncapsulationKey { algorithm: KemAlgorithm::MlKem1024, bytes: ek_bytes.to_vec() };
+    let (ct, ss) = kem::encapsulate(&ek)
+        .map_err(|_| QsshError::Crypto("ML-KEM-1024 encapsulation failed".into()))?;
+    Ok((ss.bytes.clone(), ct.bytes.clone()))
 }
 
 /// Derive session key material from ML-KEM shared secret
@@ -283,14 +240,14 @@ mod tests {
     fn test_mlkem768_key_sizes() {
         let keypair = MlKem768KeyPair::generate().unwrap();
         assert_eq!(keypair.encapsulation_key().len(), mlkem768::EK_SIZE);
-        assert_eq!(keypair.decapsulation_key().len(), mlkem768::DK_SIZE);
+        assert_eq!(keypair.decapsulation_key().len(), SEED_SIZE);
     }
 
     #[test]
     fn test_mlkem1024_key_sizes() {
         let keypair = MlKem1024KeyPair::generate().unwrap();
         assert_eq!(keypair.encapsulation_key().len(), mlkem1024::EK_SIZE);
-        assert_eq!(keypair.decapsulation_key().len(), mlkem1024::DK_SIZE);
+        assert_eq!(keypair.decapsulation_key().len(), SEED_SIZE);
     }
 
     #[test]
