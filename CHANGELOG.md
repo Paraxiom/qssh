@@ -1,5 +1,9 @@
 # Changelog
-## Unreleased
+## 0.7.1 (2026-12-03)
+
+One defect of 0.7.0 on Linux servers, found the day it was released. Same
+protocol (0.5): 0.7.1 and 0.7.0 work with each other, and it is the server
+that needs the new version.
 
 ### A shell whose input has ended is told so until it leaves (2026-12-03)
 
