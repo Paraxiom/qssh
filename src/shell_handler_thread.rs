@@ -8,6 +8,13 @@ use tokio::sync::mpsc;
 use std::process::Stdio;
 use std::os::unix::io::FromRawFd;
 
+/// The terminal's end-of-input character (Ctrl-D).
+const END_OF_INPUT: u8 = 0x04;
+/// After the client's input has ended, the terminal is told so again after this long, then
+/// after twice as long, and so on up to [`END_OF_INPUT_LONGEST_WAIT`], until the shell exits.
+const END_OF_INPUT_FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+const END_OF_INPUT_LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub struct ShellSessionThread {
     channel_id: u32,
     process: Command,  // Changed from Child to Command
@@ -230,7 +237,17 @@ impl ShellSessionThread {
         // Handle input from client
         log::info!("Shell handler entering main receive loop");
         let mut exit_code: Option<u32> = None;
+        // Once the client's input has ended: when the terminal is next told
+        // so, and how long to wait after that. See `Eof` below.
+        let mut end_of_input_again: Option<tokio::time::Instant> = None;
+        let mut end_of_input_wait = END_OF_INPUT_FIRST_WAIT;
         loop {
+            let said_again = async {
+                match end_of_input_again {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 result = transport.receive_message::<Message>() => {
                     match result {
@@ -253,11 +270,24 @@ impl ShellSessionThread {
                         // The client's input has ended. On a terminal that
                         // is said with its end-of-input character (Ctrl-D);
                         // the session goes on until the shell exits.
+                        //
+                        // A terminal has no "closed" state for its input, and
+                        // the character only means "end" to a reader that is
+                        // waiting at the start of a line. Said once while the
+                        // shell is still starting or while a command runs, it
+                        // is lost on Linux: the terminal is in its line mode
+                        // then, and when the shell comes back to read it finds
+                        // a stray byte in its place. The shell stayed at its
+                        // prompt and the session never ended. An input that
+                        // has ended answers every read with "ended", so the
+                        // character is said again, at growing intervals, until
+                        // the shell leaves.
                         Ok(Message::Channel(ChannelMessage::Eof { channel_id: ch })) if ch == channel_id => {
                             log::debug!("shell: the client's input ended");
-                            if tx_to_pty.send((vec![0x04], false)).is_err() {
+                            if tx_to_pty.send((vec![END_OF_INPUT], false)).is_err() {
                                 break;
                             }
+                            end_of_input_again = Some(tokio::time::Instant::now() + end_of_input_wait);
                         }
                         // Route data for forwarded channels (-R)
                         Ok(Message::Channel(ChannelMessage::Data { channel_id: ch, data })) => {
@@ -317,6 +347,14 @@ impl ShellSessionThread {
                     log::info!("Shell process exited");
                     exit_code = Some(status.ok().and_then(|s| s.code()).unwrap_or(255) as u32);
                     break;
+                }
+                _ = said_again => {
+                    log::trace!("shell: the end of the input is said again");
+                    if tx_to_pty.send((vec![END_OF_INPUT], false)).is_err() {
+                        break;
+                    }
+                    end_of_input_wait = (end_of_input_wait * 2).min(END_OF_INPUT_LONGEST_WAIT);
+                    end_of_input_again = Some(tokio::time::Instant::now() + end_of_input_wait);
                 }
             }
         }
