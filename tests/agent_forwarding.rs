@@ -88,10 +88,27 @@ fn start_agent(path: &std::path::Path) -> Arc<AtomicU32> {
 async fn ask(socket: &str, line: &str) -> String {
     let work = async {
         let mut stream = UnixStream::connect(socket).await.expect("the forwarded socket does not answer");
-        stream.write_all(format!("{line}\n").as_bytes()).await.unwrap();
-        stream.shutdown().await.unwrap();
+        // The other end may close without reading what is written to it (step 4: an agent that
+        // is gone). macOS then ends the conversation; Linux resets it, and may refuse the write
+        // itself. All of these say the same thing, that nothing more will come, so they end the
+        // answer here. What the answer must be is decided by the caller's comparison.
+        let ended = |e: &std::io::Error| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected
+            )
+        };
         let mut answer = String::new();
-        stream.read_to_string(&mut answer).await.unwrap();
+        if let Err(e) = stream.write_all(format!("{line}\n").as_bytes()).await {
+            assert!(ended(&e), "writing to the forwarded socket: {e}");
+            return answer;
+        }
+        if let Err(e) = stream.shutdown().await {
+            assert!(ended(&e), "closing our side of the forwarded socket: {e}");
+        }
+        if let Err(e) = stream.read_to_string(&mut answer).await {
+            assert!(ended(&e), "reading the agent's answer: {e}");
+        }
         answer
     };
     tokio::time::timeout(Duration::from_secs(20), work).await.expect("no answer came from the agent")

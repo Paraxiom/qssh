@@ -34,7 +34,7 @@ jobs:
         run: cargo build 2>&1 | grep -c "^warning:" | xargs -I{} test {} -eq 0
 
       - name: Test
-        run: cargo test --verbose
+        run: cargo test --verbose --no-fail-fast
 
   clippy:
     runs-on: ubuntu-latest
