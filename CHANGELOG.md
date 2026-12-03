@@ -1,4 +1,29 @@
 # Changelog
+## Unreleased
+
+### A shell whose input has ended is told so until it leaves (2026-12-03)
+
+- **`echo command | qssh host` could hang on a Linux server.** When a
+  client's input ends, the server tells the shell's terminal with its
+  end-of-input character (Ctrl-D). It said so once. That character only
+  means "end" to a reader waiting at the start of a line: said while the
+  shell was still starting, or while a command ran, it was lost on Linux,
+  the shell came back to its prompt, and the session never ended. The
+  server now says it again, after 100 ms and then at growing intervals up
+  to a second, until the shell exits.
+- No change of protocol, and nothing changes for a session at a keyboard,
+  for `qssh host command`, for file copy or for forwarding: only a shell on
+  a terminal whose input ends is concerned.
+- Found by the first runs of the 0.7.0 suite on Linux (the release was
+  tested on macOS, where the terminal keeps the character). One run in
+  three failed on GitHub's machine, and about one in eighty in a loaded
+  Linux container. With the input ending under a running command it failed
+  every time in the container; `tests/shell_session.rs` now has that case,
+  and it passes there with the fix.
+- Also from those runs: the agent forwarding test took the way macOS ends
+  a refused Unix connection for the only one (Linux resets it), and CI now
+  runs every test file even when one fails.
+
 ## 0.7.0 (2026-12-03), protocol 0.5
 
 The work of 21 and 22 November 2026, after the released 0.6.0 was put to

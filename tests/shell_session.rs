@@ -125,12 +125,41 @@ async fn a_shell_session_ends_with_the_shell_and_gives_its_status() {
     let client = login(port, &me.name, &known_hosts).await;
     let mut piped = std::io::Cursor::new(b"printf 'piped-%s\\n' $((6*7))\n".to_vec());
     let mut shown = Vec::new();
-    let status = tokio::time::timeout(limit, client.shell_with_io(&mut piped, &mut shown, false))
-        .await
-        .expect("a session with piped input did not end")
+    let outcome = tokio::time::timeout(limit, client.shell_with_io(&mut piped, &mut shown, false)).await;
+    let text = String::from_utf8_lossy(&shown).into_owned();
+    let status = outcome
+        .unwrap_or_else(|_| panic!("a session with piped input did not end; it showed:\n{text:?}"))
         .expect("the session failed");
-    let text = String::from_utf8_lossy(&shown);
     assert!(text.contains("piped-42"), "the output of the piped command is missing:\n{text}");
+    assert_eq!(status, 0, "{text}");
+    drop(client);
+
+    // 2b. The input ends while a command is still running. A terminal has
+    //     no "closed" state for its input: the end is said with a character
+    //     (Ctrl-D), and that character only means "end" to a reader waiting
+    //     at the start of a line. While a command runs the terminal is in
+    //     its line mode; said once then, the end is lost on Linux (when the
+    //     shell comes back to read, it finds a stray byte in its place), and
+    //     the session never ended. The server now says it again until the
+    //     shell leaves. On macOS the terminal keeps the first one, so there
+    //     this step passes with or without the fix; on Linux it failed every
+    //     time without it (tried in a container, 2026-12-03).
+    let client = login(port, &me.name, &known_hosts).await;
+    let (mut keyboard, mut input) = tokio::io::duplex(4096);
+    let mut shown = Vec::new();
+    let typing = tokio::spawn(async move {
+        keyboard.write_all(b"sleep 3; printf 'after-the-%s\\n' wait\n").await.unwrap();
+        // The command is running by now; the input ends under it.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(keyboard);
+    });
+    let outcome = tokio::time::timeout(limit, client.shell_with_io(&mut input, &mut shown, false)).await;
+    typing.abort();
+    let text = String::from_utf8_lossy(&shown).into_owned();
+    let status = outcome
+        .unwrap_or_else(|_| panic!("a session whose input ended during a command did not end; it showed:\n{text:?}"))
+        .expect("the session failed");
+    assert!(text.contains("after-the-wait"), "the output of the command is missing:\n{text}");
     assert_eq!(status, 0, "{text}");
     drop(client);
 
@@ -146,11 +175,11 @@ async fn a_shell_session_ends_with_the_shell_and_gives_its_status() {
     std::env::set_var("TERM", "vt100");
     let mut piped = std::io::Cursor::new(b"printf 'term-is-%s\\n' \"$TERM\"\n".to_vec());
     let mut shown = Vec::new();
-    let status = tokio::time::timeout(limit, second.shell_with_io(&mut piped, &mut shown, false))
-        .await
-        .expect("the second connection's session did not end")
+    let outcome = tokio::time::timeout(limit, second.shell_with_io(&mut piped, &mut shown, false)).await;
+    let text = String::from_utf8_lossy(&shown).into_owned();
+    let status = outcome
+        .unwrap_or_else(|_| panic!("the second connection's session did not end; it showed:\n{text:?}"))
         .expect("the second connection's session failed");
-    let text = String::from_utf8_lossy(&shown);
     assert!(
         text.contains("term-is-vt100"),
         "the second connection lost its terminal settings when the first one ended:\n{text}"
