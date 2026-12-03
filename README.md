@@ -28,6 +28,11 @@ server that cannot be upgraded at once, set
 `RUST_LOG=info,qssh::shell_handler_thread=warn` in `/etc/qssh/qsshd.env`
 and restart it. Details: [CHANGELOG.md](CHANGELOG.md).
 
+**0.7.1 (2026-12-03, same protocol) fixes a defect of 0.7.0 on Linux
+servers:** a shell session fed from a pipe (`echo command | qssh host`)
+could stay open after its input had ended. It is not a security defect.
+0.7.1 and 0.7.0 work with each other; upgrade the servers.
+
 ## Security notice (2026-10-15): upgrade to 0.6.0
 
 **qssh 0.5.0 and earlier have critical security defects.** Certificate login
