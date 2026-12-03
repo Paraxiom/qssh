@@ -8,26 +8,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build the one test
-        run: cargo test --test shell_session --no-run
-      - name: Where it runs
+      - name: The whole suite in order, then what it leaves behind
         run: |
-          echo "TERM=[$TERM] SHELL=[$SHELL] user=$(id -un) nproc=$(nproc)"
-          getent passwd "$(id -un)"
-          bash --version | head -1
-          uname -r
-          ls -la ~ | head -30
-          echo "--- ~/.bashrc"; cat ~/.bashrc 2>/dev/null | head -80
-          echo "--- ~/.bash_profile"; cat ~/.bash_profile 2>/dev/null | head -20
-          echo "--- ~/.profile"; cat ~/.profile 2>/dev/null | head -30
-          echo "--- ~/.inputrc"; cat ~/.inputrc 2>/dev/null || true
-          echo "--- /etc/profile.d"; ls /etc/profile.d || true
-      - name: The test, plain, twice
-        run: |
-          for i in 1 2; do cargo test --test shell_session -- --nocapture 2>&1 | tail -25 || true; done
-      - name: The test with the server log
-        run: |
-          RUST_LOG=debug cargo test --test shell_session -- --nocapture > full.log 2>&1 || true
-          grep -n -E "did not end|until then|as bytes|test result|panicked" full.log | cut -c1-1500 || true
-          echo "===== last 220 log lines before the end"
-          tail -220 full.log | cut -c1-260
+          cargo test --no-fail-fast > full.log 2>&1 || true
+          grep -E "Running|test result|FAILED|panicked|did not end|until then|as bytes" full.log | cut -c1-1500 || true
+          echo "===== processes of this account after the suite"
+          ps -u "$(id -un)" -o pid,ppid,etime,stat,args | grep -v -E "ps -u|Runner|actions-runner|/usr/bin/bash -e" | head -60 || true
+          echo "===== /tmp"
+          ls -la /tmp | head -40 || true
+          echo "===== the test again, alone, after the suite"
+          cargo test --test shell_session -- --nocapture 2>&1 | grep -E "test result|did not end|until then|as bytes" | cut -c1-1500 || true
