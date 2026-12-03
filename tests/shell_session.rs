@@ -43,6 +43,7 @@ async fn login(port: u16, username: &str, known_hosts: &std::path::Path) -> Qssh
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shell_session_ends_with_the_shell_and_gives_its_status() {
+    let _ = env_logger::builder().is_test(false).try_init();
     let home = tempfile::tempdir().unwrap();
     std::env::set_var("HOME", home.path());
     std::env::set_var("QSSH_AUDIT_LOG", home.path().join("audit.jsonl"));

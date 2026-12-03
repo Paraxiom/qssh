@@ -20,11 +20,14 @@ jobs:
           echo "--- ~/.bashrc"; cat ~/.bashrc 2>/dev/null | head -80
           echo "--- ~/.bash_profile"; cat ~/.bash_profile 2>/dev/null | head -20
           echo "--- ~/.profile"; cat ~/.profile 2>/dev/null | head -30
-          echo "--- ~/.inputrc"; cat ~/.inputrc 2>/dev/null; cat /etc/inputrc 2>/dev/null | grep -v '^#' | head -30
-      - name: The test, three times
+          echo "--- ~/.inputrc"; cat ~/.inputrc 2>/dev/null || true
+          echo "--- /etc/profile.d"; ls /etc/profile.d || true
+      - name: The test, plain, twice
         run: |
-          for i in 1 2 3; do cargo test --test shell_session -- --nocapture 2>&1 | tail -30; done || true
-      - name: The test with HOME pointing at an empty directory
+          for i in 1 2; do cargo test --test shell_session -- --nocapture 2>&1 | tail -25 || true; done
+      - name: The test with the server log
         run: |
-          mkdir -p /tmp/emptyhome && HOME_FOR_NOTE=/tmp/emptyhome && echo "(the server uses the account's home from the password file, so this only shows the client side)"
-          cargo test --test shell_session -- --nocapture 2>&1 | tail -12 || true
+          RUST_LOG=debug cargo test --test shell_session -- --nocapture > full.log 2>&1 || true
+          grep -n -E "did not end|until then|as bytes|test result|panicked" full.log | cut -c1-1500 || true
+          echo "===== last 220 log lines before the end"
+          tail -220 full.log | cut -c1-260
