@@ -146,10 +146,15 @@ async fn a_shell_session_ends_with_the_shell_and_gives_its_status() {
     std::env::set_var("TERM", "vt100");
     let mut piped = std::io::Cursor::new(b"printf 'term-is-%s\\n' \"$TERM\"\n".to_vec());
     let mut shown = Vec::new();
-    let status = tokio::time::timeout(limit, second.shell_with_io(&mut piped, &mut shown, false))
-        .await
-        .expect("the second connection's session did not end")
-        .expect("the second connection's session failed");
+    let outcome = tokio::time::timeout(limit, second.shell_with_io(&mut piped, &mut shown, false)).await;
+    let status = match outcome {
+        Ok(status) => status.expect("the second connection's session failed"),
+        Err(_) => panic!(
+            "the second connection's session did not end; until then it showed:\n{}\n(as bytes: {:?})",
+            String::from_utf8_lossy(&shown),
+            String::from_utf8_lossy(&shown)
+        ),
+    };
     let text = String::from_utf8_lossy(&shown);
     assert!(
         text.contains("term-is-vt100"),
