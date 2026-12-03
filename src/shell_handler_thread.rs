@@ -18,6 +18,8 @@ pub struct ShellSessionThread {
     channel_router: Option<ForwardedChannelRouter>,
     /// Sender for new forwarded channel open requests (server notifies handler)
     forwarded_channel_tx: Option<mpsc::Sender<ForwardedChannelOpen>>,
+    /// Where the messages that are not the shell's go while it runs.
+    other_messages: Option<mpsc::Sender<Message>>,
 }
 
 /// Represents an incoming ForwardedTcpip channel open from the remote forward listener
@@ -40,6 +42,9 @@ impl ShellSessionThread {
         term: Option<String>,
         width: u16,
         height: u16,
+        // The forced command of a restricted key: it runs on the terminal
+        // in place of the login shell.
+        forced_command: Option<String>,
     ) -> Result<Self> {
         log::info!("Spawning thread-based PTY shell for user {} on channel {}", username, channel_id);
         
@@ -79,8 +84,11 @@ impl ShellSessionThread {
 
         // Spawn shell with PTY slave
         let mut cmd = Command::new(&shell);
-        cmd.arg("-il")  // -i for interactive, -l for login shell
-           .stdin(unsafe { Stdio::from_raw_fd(slave_stdin) })
+        match &forced_command {
+            Some(command) => cmd.arg("-c").arg(command),
+            None => cmd.arg("-il"), // -i for interactive, -l for login shell
+        };
+        cmd.stdin(unsafe { Stdio::from_raw_fd(slave_stdin) })
            .stdout(unsafe { Stdio::from_raw_fd(slave_stdout) })
            .stderr(unsafe { Stdio::from_raw_fd(slave_stderr) })
            .kill_on_drop(true);
@@ -118,12 +126,23 @@ impl ShellSessionThread {
             pty,
             channel_router: None,
             forwarded_channel_tx: None,
+            other_messages: None,
         })
     }
     
     /// Set an extra environment variable on the shell process (before run())
     pub fn set_env(&mut self, key: &str, value: &str) {
         self.process.env(key, value);
+    }
+
+    /// While the shell runs, its loop is the only reader of the
+    /// connection. What it reads that is not the shell's (a forward being
+    /// opened, a command on another channel, a request to listen, a ping)
+    /// goes to `sender`, to be served as it would be without a shell.
+    /// Until 0.6.0 those messages were dropped: a forward could not be
+    /// used while the shell was open.
+    pub fn set_other_messages(&mut self, sender: mpsc::Sender<Message>) {
+        self.other_messages = Some(sender);
     }
 
     /// Set the channel router for dispatching forwarded channel data
@@ -145,12 +164,27 @@ impl ShellSessionThread {
         // Start the PTY I/O threads FIRST
         log::debug!("Starting PTY threads");
         let pty_master_fd = self.pty.master_fd();
-        let (tx_to_pty, mut rx_from_pty, original_slave_fd) = self.pty.start_threads();
+        // What the client types is given room back as the terminal takes
+        // it (see `transport::flow`): declared before anything is read.
+        transport.flow().give_back_by_hand(channel_id);
+        let (tx_to_pty, mut rx_from_pty, original_slave_fd, mut written) = self.pty.start_threads();
+        let transport_written = transport.clone();
+        let written_task = tokio::spawn(async move {
+            while let Some(bytes) = written.recv().await {
+                transport_written.data_taken(channel_id, bytes).await;
+            }
+        });
         
         // NOW spawn the shell process - after PTY threads are ready
         log::debug!("Spawning shell process");
-        let mut process = self.process.spawn()
+        // The command holds this process's copies of the terminal's shell
+        // side. They must not outlive the spawn: while one stays open here,
+        // the terminal never reports that the shell is gone, and the task
+        // that carries the shell's output never ends by itself.
+        let mut command = std::mem::replace(&mut self.process, Command::new("true"));
+        let mut process = command.spawn()
             .map_err(QsshError::Io)?;
+        drop(command);
         
         // Close the original slave FD since we duplicated it for the shell process
         unsafe { libc::close(original_slave_fd); }
@@ -169,17 +203,16 @@ impl ShellSessionThread {
         
         // Spawn task to forward PTY output to client
         let transport_out = transport.clone();
-        let output_task = tokio::spawn(async move {
+        let mut output_task = tokio::spawn(async move {
             log::debug!("Starting PTY output forwarding task");
             while let Some(data) = rx_from_pty.recv().await {
-                log::debug!("Forwarding {} bytes from PTY to client: {:?}", data.len(), 
-                    String::from_utf8_lossy(&data[..std::cmp::min(50, data.len())]));
+                log::trace!("shell: {} bytes to the client", data.len());
                 let msg = Message::Channel(ChannelMessage::Data {
                     channel_id,
                     data,
                 });
                 match transport_out.send_message(&msg).await {
-                    Ok(_) => log::debug!("Successfully sent PTY data to client"),
+                    Ok(_) => {}
                     Err(e) => {
                         log::error!("Failed to send PTY data: {}", e);
                         break;
@@ -196,25 +229,35 @@ impl ShellSessionThread {
         
         // Handle input from client
         log::info!("Shell handler entering main receive loop");
+        let mut exit_code: Option<u32> = None;
         loop {
-            log::info!("Shell handler waiting for message from client...");
             tokio::select! {
                 result = transport.receive_message::<Message>() => {
-                    log::info!("Shell handler received result from transport");
                     match result {
                         Ok(Message::Channel(ChannelMessage::Data { channel_id: ch, data })) if ch == channel_id => {
-                            log::info!("Shell handler received {} bytes from client for PTY: {:?}",
-                                data.len(), String::from_utf8_lossy(&data));
-                            if tx_to_pty.send(data.clone()).await.is_err() {
+                            // Never the bytes themselves: they are what the
+                            // user types, passwords included.
+                            log::trace!("shell: {} bytes from the client", data.len());
+                            // Never waits: the channel's window bounds
+                            // this queue, so a shell that does not read
+                            // its terminal holds up nothing else.
+                            if tx_to_pty.send((data, true)).is_err() {
                                 log::error!("Failed to send data to PTY");
                                 break;
                             }
-                            log::info!("Shell handler successfully forwarded {} bytes to PTY", data.len());
-                            log::info!("Shell handler continuing loop, waiting for next message");
                         }
                         Ok(Message::Channel(ChannelMessage::Close { channel_id: ch })) if ch == channel_id => {
                             log::info!("Channel {} closed by client", ch);
                             break;
+                        }
+                        // The client's input has ended. On a terminal that
+                        // is said with its end-of-input character (Ctrl-D);
+                        // the session goes on until the shell exits.
+                        Ok(Message::Channel(ChannelMessage::Eof { channel_id: ch })) if ch == channel_id => {
+                            log::debug!("shell: the client's input ended");
+                            if tx_to_pty.send((vec![0x04], false)).is_err() {
+                                break;
+                            }
                         }
                         // Route data for forwarded channels (-R)
                         Ok(Message::Channel(ChannelMessage::Data { channel_id: ch, data })) => {
@@ -257,15 +300,22 @@ impl ShellSessionThread {
                                 router.remove(ch).await;
                             }
                         }
-                        Ok(_) => {}
+                        Ok(other) => {
+                            if let Some(ref others) = self.other_messages {
+                                if others.send(other).await.is_err() {
+                                    log::debug!("shell: nobody serves the other messages any more");
+                                }
+                            }
+                        }
                         Err(e) => {
                             log::error!("Shell handler transport receive error: {}", e);
                             break;
                         }
                     }
                 }
-                _ = process.wait() => {
+                status = process.wait() => {
                     log::info!("Shell process exited");
+                    exit_code = Some(status.ok().and_then(|s| s.code()).unwrap_or(255) as u32);
                     break;
                 }
             }
@@ -273,11 +323,25 @@ impl ShellSessionThread {
         
         // Clean up
         let _ = process.kill().await;
-        output_task.abort();
+        // What the shell printed last is still on its way to the client:
+        // let it out before the end is announced. The terminal's reader
+        // ends when the shell's side of it closes; a process left behind
+        // with the terminal open is not waited for.
+        if tokio::time::timeout(tokio::time::Duration::from_millis(1500), &mut output_task)
+            .await
+            .is_err()
+        {
+            output_task.abort();
+        }
+        written_task.abort();
         
         log::info!("Shell session ended for user {} on channel {}", self.username, self.channel_id);
         
-        // Send EOF
+        // The shell's exit status, then the end of the channel.
+        if let Some(exit_code) = exit_code {
+            let status = Message::Channel(ChannelMessage::ExitStatus { channel_id: self.channel_id, exit_code });
+            let _ = self.transport.send_message(&status).await;
+        }
         let eof = Message::Channel(ChannelMessage::Eof { channel_id: self.channel_id });
         let _ = self.transport.send_message(&eof).await;
         

@@ -12,7 +12,16 @@ use crate::{PqAlgorithm, KexAlgorithm};
 /// handshake transcript and the KEM secret (`HostAuth`); the client checks
 /// the key against known_hosts. `FalconSignedShares` is gone. 0.2 peers are
 /// refused.
-pub const PROTOCOL_VERSION: (u8, u8) = (0, 3);
+/// 0.4: a command's streams are connected while it runs. What the client
+/// sends as `Data` on the command's channel is its standard input (ended by
+/// the client's `Eof`); its standard output comes back as `Data` and its
+/// error output as `ExtendedData`, in chunks, as they are produced. A 0.3
+/// peer does not know `ExtendedData` and gave a command no input: refused.
+/// 0.5: flow control per channel (see `transport::flow`). Each side sends on
+/// a channel only what its window allows and gives room back with
+/// `WindowAdjust` as the data is taken. A 0.4 peer counts nothing and never
+/// gives room back: it would stop after the first window, so it is refused.
+pub const PROTOCOL_VERSION: (u8, u8) = (0, 5);
 
 /// Protocol messages
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +243,23 @@ pub enum ChannelMessage {
     AgentForwardSuccess {
         channel_id: u32,
         socket_path: String,
+    },
+    /// A command's error output (protocol 0.4). `Data` on the same channel
+    /// is its standard output. Last in the list: the values before it keep
+    /// their encoding.
+    ExtendedData {
+        channel_id: u32,
+        data: Vec<u8>,
+    },
+    /// The server refuses a request made on this channel (a terminal, agent
+    /// or display forwarding) and says why: the key's restrictions, most
+    /// often. The session goes on without what was asked. Added after
+    /// `ExtendedData`, in protocol 0.4, before any release of it.
+    RequestFailure {
+        channel_id: u32,
+        /// What was asked: `pty`, `agent-forwarding` or `x11-forwarding`.
+        request: String,
+        reason: String,
     },
 }
 

@@ -56,12 +56,27 @@ struct Args {
     /// Maximum concurrent connections
     #[clap(long, default_value = "100")]
     max_connections: usize,
+
+    /// Refuse every login with a password. (Without this option an account
+    /// may log in with a password only if `qssh-passwd` gave it one; the
+    /// system's passwords are never read.)
+    #[clap(long)]
+    no_password_auth: bool,
+
+    /// Who may reach a listener a client asks of this server (`qssh -R`):
+    /// `no`, only this machine, whatever the client asks; `yes`, every
+    /// machine that reaches this one; `clientspecified`, what the client
+    /// asks. As OpenSSH's GatewayPorts.
+    #[clap(long, default_value = "no", value_name = "no|yes|clientspecified")]
+    gateway_ports: String,
     
-    /// Enable QKD support
+    /// No effect on sessions yet: the address of a QKD key service is
+    /// announced to clients, but no key from it is used. Sessions are
+    /// post-quantum only.
     #[clap(long)]
     qkd: bool,
     
-    /// QKD configuration file
+    /// The key service to announce with --qkd (see there)
     #[clap(long)]
     qkd_config: Option<PathBuf>,
     
@@ -77,11 +92,12 @@ struct Args {
     #[clap(long, default_value = "/var/run/qsshd.pid")]
     pid_file: PathBuf,
 
-    /// Use quantum-native transport (768-byte indistinguishable frames)
+    /// No effect, kept so that old command lines still run: the transport
+    /// of fixed-size frames is not connected to any connection
     #[clap(long)]
     quantum_native: bool,
 
-    /// Use classical transport (for compatibility)
+    /// No effect, kept so that old command lines still run
     #[clap(long)]
     classical: bool,
 }
@@ -165,11 +181,13 @@ fn daemonize(pid_file: &PathBuf) {
 
 async fn async_main(args: Args) {
     // Initialize logging
-    if args.verbose {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug")).init();
-    } else {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    }
+    // Every record on one line, whatever a client put in it
+    // (src/logline.rs): the log is read line by line, by people and by
+    // qssh-guard.
+    let default_level = if args.verbose { "debug" } else { "info" };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_level))
+        .format(qssh::logline::format)
+        .init();
 
     // Generate keys mode
     if args.generate_keys {
@@ -203,7 +221,17 @@ async fn async_main(args: Args) {
                 for (username, pubkey) in keys {
                     config.add_authorized_key(&username, pubkey);
                 }
-                log::info!("Loaded {} authorized keys", config.authorized_keys.len());
+                // Said plainly, because the name of the option suggests
+                // otherwise: nothing reads this list when a login is
+                // decided (src/auth.rs, `load_user_keys`).
+                log::warn!(
+                    "{} key(s) listed in {:?}. This file does NOT decide logins: qsshd reads each \
+                     account's own ~/.qssh/authorized_keys (or ~/.ssh/authorized_keys when the first \
+                     does not exist). Removing a key from {:?} revokes nothing",
+                    config.authorized_keys.len(),
+                    args.authorized_keys,
+                    args.authorized_keys
+                );
             }
             Err(e) => {
                 eprintln!("Failed to load authorized keys: {}", e);
@@ -231,6 +259,29 @@ async fn async_main(args: Args) {
             }
         },
         None => log::info!("Certificate login disabled (no --trusted-user-ca-keys)"),
+    }
+
+    config.password_authentication = !args.no_password_auth;
+    log::info!(
+        "Password login: {}",
+        if config.password_authentication {
+            "for the accounts qssh-passwd gave a password"
+        } else {
+            "refused (--no-password-auth)"
+        }
+    );
+    config.gateway_ports = match args.gateway_ports.parse() {
+        Ok(setting) => setting,
+        Err(e) => {
+            eprintln!("--gateway-ports {}", e);
+            process::exit(1);
+        }
+    };
+    if config.gateway_ports != qssh::server::GatewayPorts::No {
+        log::warn!(
+            "Listeners asked by clients may be reached from other machines (--gateway-ports {})",
+            args.gateway_ports
+        );
     }
 
     // Host key: the server's persistent identity. Every handshake is signed
@@ -268,7 +319,10 @@ async fn async_main(args: Args) {
     }
 
     if args.qkd {
-        log::info!("QKD support enabled");
+        log::warn!(
+            "--qkd: the key service's address is announced to clients, but no key from it is used: \
+             sessions are post-quantum only"
+        );
         config.qkd_enabled = true;
 
         if let Some(qkd_config_path) = &args.qkd_config {
@@ -307,17 +361,16 @@ async fn async_main(args: Args) {
     let server = QsshServer::new(config);
 
     log::info!("Starting QSSH server on {}", args.listen);
-    log::info!("Post-quantum algorithms: SPHINCS+, Falcon");
-    if quantum_native {
-        log::info!("Transport: Quantum-native (768-byte indistinguishable frames)");
-    } else {
-        log::info!("Transport: Classical (variable-size frames)");
+    // What a connection really uses (src/handshake.rs, src/transport/mod.rs).
+    // Until 0.6.0 these lines named SPHINCS+, which no handshake uses, and a
+    // transport of 768-byte frames that is not wired into any connection.
+    log::info!("Key exchange: ML-KEM-1024 (ML-KEM-768 as the fallback); host and user keys: Falcon-512");
+    log::info!("Transport: AES-256-GCM frames, each as long as its message (frame sizes are visible)");
+    if args.quantum_native {
+        log::warn!("--quantum-native has no effect: the fixed-size frame transport is not connected to the server");
     }
-    if args.qkd {
-        log::info!("QKD: Enabled");
-    } else {
-        log::info!("QKD: Disabled");
-    }
+    let _ = quantum_native;
+    log::info!("QKD: not used (sessions are post-quantum only)");
 
     // Start server
     match server.start().await {

@@ -86,10 +86,40 @@ impl ReconnectConfig {
 enum ExecEvent {
     Accepted,
     Data(Vec<u8>),
+    /// The command's error output.
+    ErrData(Vec<u8>),
     ExitStatus(u32),
     Eof,
     Close,
     Error(String),
+}
+
+/// A buffer two writers can share: what `exec_with_status` collects a
+/// command's two outputs into, in the order they arrive.
+#[derive(Clone, Default)]
+struct SharedBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl SharedBuffer {
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+}
+
+impl tokio::io::AsyncWrite for SharedBuffer {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 /// QSSH client
@@ -139,6 +169,26 @@ impl QsshClient {
     /// Used after exec (-c) completes to keep the connection alive for -R forwards.
     /// Reads from transport and dispatches ForwardedTcpip channel opens and data.
     /// Runs until the transport closes or a signal is received.
+    /// Serve the forwards as [`QsshClient::run_forward_loop`] does, until
+    /// none of them carries a connection any more (at once, if none does).
+    /// This is what follows a command when forwards were asked for with it:
+    /// as with OpenSSH, the program then leaves, and does not stay for
+    /// forwards nobody uses.
+    pub async fn serve_forwards_while_in_use(&self) -> Result<()> {
+        let idle = async {
+            loop {
+                if self.forwarded_channel_router.is_empty().await {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        };
+        tokio::select! {
+            ended = self.run_forward_loop() => ended,
+            _ = idle => Ok(()),
+        }
+    }
+
     pub async fn run_forward_loop(&self) -> Result<()> {
         let transport = self.transport.as_ref()
             .ok_or_else(|| QsshError::Protocol("Not connected".into()))?;
@@ -172,6 +222,12 @@ impl QsshClient {
                         }
                     });
                 }
+                // The server opens a channel to our agent.
+                Ok(Message::Channel(ChannelMessage::Open {
+                    channel_id,
+                    channel_type: ChannelType::AgentForward,
+                    ..
+                })) => agent_channel_opened(channel_id, self.agent_forward_enabled, transport, &self.forwarded_channel_router),
                 Ok(Message::Channel(ChannelMessage::Accept { channel_id, .. })) => {
                     // Route Accept to local-forward or forwarded channel handlers
                     self.forwarded_channel_router.route_data(channel_id, Vec::new()).await;
@@ -378,13 +434,56 @@ impl QsshClient {
         rekey_with_transport(transport).await
     }
 
-    /// Open an interactive shell session
+    /// Open an interactive shell session on this process's terminal.
     pub async fn shell(&self) -> Result<()> {
+        self.shell_with_status().await.map(|_| ())
+    }
+
+    /// The same, returning the remote shell's exit status (255 when the
+    /// server sent none).
+    pub async fn shell_with_status(&self) -> Result<u32> {
+        let mut stdin = tokio::io::stdin();
+        let mut stdout = tokio::io::stdout();
+        let raw_terminal = atty::is(atty::Stream::Stdin);
+        self.shell_with_io(&mut stdin, &mut stdout, raw_terminal).await
+    }
+
+    /// A shell session over the given input and output. `raw_terminal`:
+    /// this process's terminal is put in raw mode for the session and its
+    /// size changes are passed on (only meaningful when `stdin` is that
+    /// terminal). Returns the remote shell's exit status.
+    ///
+    /// The session ends when the server ends it (the shell exited). The end
+    /// of `stdin` is passed to the shell as an end of input; it does not
+    /// end the session by itself, so what the shell still prints arrives.
+    pub async fn shell_with_io(
+        &self,
+        stdin: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+        stdout: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+        raw_terminal: bool,
+    ) -> Result<u32> {
+        let mut stderr = tokio::io::stderr();
+        self.shell_with_streams(stdin, stdout, &mut stderr, raw_terminal).await
+    }
+
+    /// The same, with the place for what does not come from the terminal:
+    /// the error output of a session that runs without one (a key that may
+    /// not have a terminal), and the server's refusals (`qssh: ...`).
+    pub async fn shell_with_streams(
+        &self,
+        stdin: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+        stdout: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+        stderr: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+        raw_terminal: bool,
+    ) -> Result<u32> {
         let transport = self.transport.as_ref()
             .ok_or_else(|| QsshError::Protocol("Not connected".into()))?;
         
         // Open shell channel
         let channel_id = self.channel_manager.open_channel(ChannelType::Session).await?;
+        // What the server sends on this channel is given room back as it is
+        // really written to our outputs (see `transport::flow`).
+        transport.flow().give_back_by_hand(channel_id);
         
         let open_msg = Message::Channel(ChannelMessage::Open {
             channel_id,
@@ -430,23 +529,43 @@ impl QsshClient {
         }
         
         // Handle interactive shell
-        self.handle_shell_session(channel_id).await
+        self.handle_shell_session(channel_id, stdin, stdout, stderr, raw_terminal).await
     }
     
-    /// Execute a command and return (output, exit_code).
-    /// Exit code is 0 on success, or the remote process exit code.
-    /// Returns 255 if the server didn't send an exit status.
+    /// Run a command with its three streams connected (protocol 0.4), and
+    /// return its exit status (255 if the server sent none).
+    ///
+    /// - `stdin`: what the command reads. Its end is passed on as the end of
+    ///   the command's input. `None`: the command has no input and sees the
+    ///   end of it at once.
+    /// - `stdout`, `stderr`: where the command's two outputs are written,
+    ///   chunk by chunk, as they arrive. They are bytes, not text.
+    ///
+    /// There is no limit on how long the command runs or how much it reads
+    /// or writes. A connection lost during the command is an error, not an
+    /// exit status.
     ///
     /// Uses a dedicated reader task to avoid message-stealing race with
     /// port forwarding channels. The reader task dispatches forwarding
     /// messages to the router while feeding exec-channel events through
     /// an mpsc channel.
-    pub async fn exec_with_status(&self, command: &str) -> Result<(String, u32)> {
+    pub async fn exec_stream(
+        &self,
+        command: &str,
+        mut stdin: Option<&mut (dyn tokio::io::AsyncRead + Unpin + Send)>,
+        stdout: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+        stderr: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    ) -> Result<u32> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let transport = self.transport.as_ref()
             .ok_or_else(|| QsshError::Protocol("Not connected".into()))?;
 
         // Open exec channel
         let channel_id = self.channel_manager.open_channel(ChannelType::Session).await?;
+        // What the command prints is given room back as it is really
+        // written to our outputs (see `transport::flow`).
+        transport.flow().give_back_by_hand(channel_id);
 
         let open_msg = Message::Channel(ChannelMessage::Open {
             channel_id,
@@ -460,29 +579,35 @@ impl QsshClient {
         // Spawn a dedicated reader task that owns the transport reader lock.
         // This eliminates the race where exec_with_status and run_forward_loop
         // compete for the same receive_message() Mutex.
-        let (exec_tx, mut exec_rx) = tokio::sync::mpsc::channel::<ExecEvent>(64);
+        // No limit of its own: the channel's window bounds what can wait in
+        // it, and the reader never waits to put something there.
+        let (exec_tx, mut exec_rx) = tokio::sync::mpsc::unbounded_channel::<ExecEvent>();
         let transport_reader = transport.clone();
         let router = self.forwarded_channel_router.clone();
         let registry = self.remote_forward_registry.clone();
+        let agent_asked_for = self.agent_forward_enabled;
 
         let reader_handle = tokio::spawn(async move {
             loop {
                 match transport_reader.receive_message::<Message>().await {
                     // Exec channel events → send to exec_rx
                     Ok(Message::Channel(ChannelMessage::Accept { channel_id: ch_id, .. })) if ch_id == channel_id => {
-                        let _ = exec_tx.send(ExecEvent::Accepted).await;
+                        let _ = exec_tx.send(ExecEvent::Accepted);
                     }
                     Ok(Message::Channel(ChannelMessage::Data { channel_id: ch_id, data })) if ch_id == channel_id => {
-                        let _ = exec_tx.send(ExecEvent::Data(data)).await;
+                        let _ = exec_tx.send(ExecEvent::Data(data));
+                    }
+                    Ok(Message::Channel(ChannelMessage::ExtendedData { channel_id: ch_id, data })) if ch_id == channel_id => {
+                        let _ = exec_tx.send(ExecEvent::ErrData(data));
                     }
                     Ok(Message::Channel(ChannelMessage::ExitStatus { channel_id: ch_id, exit_code: code })) if ch_id == channel_id => {
-                        let _ = exec_tx.send(ExecEvent::ExitStatus(code)).await;
+                        let _ = exec_tx.send(ExecEvent::ExitStatus(code));
                     }
                     Ok(Message::Channel(ChannelMessage::Eof { channel_id: ch_id })) if ch_id == channel_id => {
-                        let _ = exec_tx.send(ExecEvent::Eof).await;
+                        let _ = exec_tx.send(ExecEvent::Eof);
                     }
                     Ok(Message::Channel(ChannelMessage::Close { channel_id: ch_id })) if ch_id == channel_id => {
-                        let _ = exec_tx.send(ExecEvent::Close).await;
+                        let _ = exec_tx.send(ExecEvent::Close);
                     }
 
                     // Forwarded channel open → spawn handler (no message stealing)
@@ -508,6 +633,13 @@ impl QsshClient {
                         });
                     }
 
+                    // The server opens a channel to our agent.
+                    Ok(Message::Channel(ChannelMessage::Open {
+                        channel_id: ch_id,
+                        channel_type: ChannelType::AgentForward,
+                        ..
+                    })) => agent_channel_opened(ch_id, agent_asked_for, &transport_reader, &router),
+
                     // Other channel messages → route to forwarded channel handlers
                     Ok(Message::Channel(ChannelMessage::Accept { channel_id: ch_id, .. })) => {
                         router.route_data(ch_id, Vec::new()).await;
@@ -523,12 +655,12 @@ impl QsshClient {
                     }
 
                     Ok(Message::Disconnect(_)) => {
-                        let _ = exec_tx.send(ExecEvent::Error("Server disconnected".into())).await;
+                        let _ = exec_tx.send(ExecEvent::Error("Server disconnected".into()));
                         break;
                     }
                     Ok(_) => {} // Ignore other messages (keepalive, rekey acks, etc.)
                     Err(e) => {
-                        let _ = exec_tx.send(ExecEvent::Error(format!("{}", e))).await;
+                        let _ = exec_tx.send(ExecEvent::Error(format!("{}", e)));
                         break;
                     }
                 }
@@ -570,30 +702,81 @@ impl QsshClient {
 
         transport.send_message(&exec_msg).await?;
 
-        // Collect output from the mpsc channel (reader task handles all routing)
-        let mut output = Vec::new();
+        // The command's input, its two outputs and its exit status, as they
+        // come (the reader task does all the routing).
         let mut exit_code: u32 = 255;
+        let mut failure: Option<QsshError> = None;
 
-        let collect_timeout = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            async {
-                while let Some(event) = exec_rx.recv().await {
-                    match event {
-                        ExecEvent::Data(data) => output.extend_from_slice(&data),
-                        ExecEvent::ExitStatus(code) => exit_code = code,
-                        ExecEvent::Eof | ExecEvent::Close => break,
-                        ExecEvent::Error(e) => {
-                            log::warn!("Exec reader error: {}", e);
-                            break;
+        // Our input to the command, to its end, then the end said (`Eof`).
+        // It is one future kept across the loop below, beside the output:
+        // when it waits for room on the channel, the output is still
+        // written. (Sent from inside the loop, a command that echoes a
+        // large input would stop both sides: we would wait for room to
+        // send, the command for us to read.)
+        let input = async {
+            let mut buf = vec![0u8; 16 * 1024];
+            if let Some(input) = stdin.as_mut() {
+                loop {
+                    match input.read(&mut buf).await {
+                        Ok(n) if n > 0 => {
+                            let msg = Message::Channel(ChannelMessage::Data {
+                                channel_id,
+                                data: buf[..n].to_vec(),
+                            });
+                            transport.send_message(&msg).await?;
                         }
-                        _ => {}
+                        // The end of our input (or a read error): the end
+                        // of the command's input.
+                        _ => break,
                     }
                 }
-            },
-        ).await;
-
-        if collect_timeout.is_err() {
-            log::warn!("Exec command timed out after 30s");
+            }
+            // With no input to give this is said at once, so that a command
+            // that reads its input sees the end of it.
+            let _ = transport
+                .send_message(&Message::Channel(ChannelMessage::Eof { channel_id }))
+                .await;
+            Ok::<(), QsshError>(())
+        };
+        tokio::pin!(input);
+        let mut input_open = true;
+        loop {
+            tokio::select! {
+                event = exec_rx.recv() => match event {
+                    Some(ExecEvent::Data(data)) => {
+                        if let Err(e) = stdout.write_all(&data).await {
+                            failure = Some(e.into());
+                            break;
+                        }
+                        let _ = stdout.flush().await;
+                        transport.data_taken(channel_id, data.len()).await;
+                    }
+                    Some(ExecEvent::ErrData(data)) => {
+                        if let Err(e) = stderr.write_all(&data).await {
+                            failure = Some(e.into());
+                            break;
+                        }
+                        let _ = stderr.flush().await;
+                        transport.data_taken(channel_id, data.len()).await;
+                    }
+                    Some(ExecEvent::ExitStatus(code)) => exit_code = code,
+                    Some(ExecEvent::Eof) | Some(ExecEvent::Close) | None => break,
+                    Some(ExecEvent::Error(e)) => {
+                        failure = Some(QsshError::Connection(format!(
+                            "the connection was lost during the command: {}", e
+                        )));
+                        break;
+                    }
+                    Some(ExecEvent::Accepted) => {}
+                },
+                sent = &mut input, if input_open => {
+                    input_open = false;
+                    if let Err(e) = sent {
+                        failure = Some(e);
+                        break;
+                    }
+                },
+            }
         }
 
         // Stop the reader task — run_forward_loop will start its own reader
@@ -603,7 +786,21 @@ impl QsshClient {
         let close_msg = Message::Channel(ChannelMessage::Close { channel_id });
         let _ = transport.send_message(&close_msg).await;
 
-        Ok((String::from_utf8_lossy(&output).into_owned(), exit_code))
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(exit_code),
+        }
+    }
+
+    /// Execute a command and return (output, exit_code): its standard and
+    /// error output together, as text. For bytes, for input, or to keep
+    /// the two outputs apart, use [`QsshClient::exec_stream`].
+    pub async fn exec_with_status(&self, command: &str) -> Result<(String, u32)> {
+        let collected = SharedBuffer::default();
+        let (mut out, mut err) = (collected.clone(), collected.clone());
+        let exit_code = self.exec_stream(command, None, &mut out, &mut err).await?;
+        let bytes = collected.take();
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), exit_code))
     }
 
     /// Execute a command (returns output only, for backward compatibility)
@@ -681,15 +878,30 @@ impl QsshClient {
     }
     
     /// Handle interactive shell session
-    async fn handle_shell_session(&self, channel_id: u32) -> Result<()> {
+    async fn handle_shell_session(
+        &self,
+        channel_id: u32,
+        stdin: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+        stdout: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+        stderr: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+        raw_terminal: bool,
+    ) -> Result<u32> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// What the task that reads the connection hands to the session.
+        enum FromServer {
+            Output(Vec<u8>),
+            ErrorOutput(Vec<u8>),
+            /// The server refused a request: (what, why).
+            Refused(String, String),
+        }
 
         let transport = self.transport.as_ref()
             .ok_or_else(|| QsshError::Protocol("Transport not available".into()))?
             .clone();
-        
+
         log::info!("Shell session started (channel {})", channel_id);
-        
+
         // Request PTY allocation from server with actual terminal dimensions
         let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".to_string());
         let (cols, rows) = terminal_size().unwrap_or((80, 24));
@@ -703,32 +915,22 @@ impl QsshClient {
             modes: vec![], // Terminal modes
         });
         transport.send_message(&pty_req).await?;
-        
+
         // Request shell
         let shell_req = Message::Channel(ChannelMessage::ShellRequest { channel_id });
         transport.send_message(&shell_req).await?;
-        
+
         // Wait a moment for shell to be ready
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-        
-        // Set terminal to raw mode
-        let stdin = tokio::io::stdin();
-        let mut stdout = tokio::io::stdout();
-        
-        // Save current terminal settings and set raw mode (only if we have a TTY)
-        let is_tty = atty::is(atty::Stream::Stdin);
-        log::debug!("Terminal is TTY: {}", is_tty);
-        
-        let term_settings = if is_tty {
+
+        // Save current terminal settings and set raw mode (only on a terminal)
+        let mut term_settings = if raw_terminal {
             match termios::Termios::from_fd(0) {
                 Ok(settings) => {
-                    log::debug!("Setting terminal to raw mode");
                     let mut raw = settings;
                     termios::cfmakeraw(&mut raw);
                     match termios::tcsetattr(0, termios::TCSANOW, &raw) {
-                        Ok(_) => {
-                            Some(settings)
-                        },
+                        Ok(_) => Some(settings),
                         Err(e) => {
                             log::warn!("Could not set raw mode: {}", e);
                             None
@@ -741,14 +943,11 @@ impl QsshClient {
                 }
             }
         } else {
-            log::debug!("Not a TTY, skipping terminal raw mode");
             None
         };
-        
-        // Don't use BufReader for raw mode - read directly
-        let mut stdin = stdin;
+
         let mut buffer = vec![0u8; 1024];
-        
+
         // Clone transport for reading in separate task
         let transport_read = transport.clone();
         let transport_write = transport.clone();
@@ -757,19 +956,41 @@ impl QsshClient {
         let registry = self.remote_forward_registry.clone();
         let router = self.forwarded_channel_router.clone();
 
+        // The remote shell's exit status, when the server sends it.
+        let exit_status = Arc::new(std::sync::atomic::AtomicU32::new(255));
+        let exit_seen = exit_status.clone();
+
+        let agent_asked_for = self.agent_forward_enabled;
+
         // Spawn task to handle incoming messages from server
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        // No limit of its own: the channel's window bounds what can wait in
+        // it, and the reader never waits to put something there.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<FromServer>();
         let read_task = tokio::spawn(async move {
             loop {
                 match transport_read.receive_message::<Message>().await {
+                    Ok(Message::Channel(ChannelMessage::ExitStatus { channel_id: ch_id, exit_code })) if ch_id == channel_id => {
+                        exit_seen.store(exit_code, std::sync::atomic::Ordering::SeqCst);
+                    }
                     Ok(Message::Channel(ChannelMessage::Data { channel_id: ch_id, data })) if ch_id == channel_id => {
                         // Filter out single null bytes (success indicators)
                         if data.len() == 1 && data[0] == 0 {
+                            transport_read.data_dropped(channel_id, 1);
                             continue;
                         }
-                        let preview = String::from_utf8_lossy(&data[..std::cmp::min(50, data.len())]);
-                        log::debug!("Received {} bytes of data from server: {:?}", data.len(), preview);
-                        if tx.send(data).await.is_err() {
+                        log::trace!("shell: {} bytes from the server", data.len());
+                        if tx.send(FromServer::Output(data)).is_err() {
+                            break;
+                        }
+                    }
+                    // A session without a terminal has its error output apart.
+                    Ok(Message::Channel(ChannelMessage::ExtendedData { channel_id: ch_id, data })) if ch_id == channel_id => {
+                        if tx.send(FromServer::ErrorOutput(data)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Message::Channel(ChannelMessage::RequestFailure { channel_id: ch_id, request, reason })) if ch_id == channel_id => {
+                        if tx.send(FromServer::Refused(request, reason)).is_err() {
                             break;
                         }
                     }
@@ -803,21 +1024,12 @@ impl QsshClient {
                             }
                         });
                     }
-                    // Handle incoming AgentForward channel opens from server
+                    // The server opens a channel to our agent.
                     Ok(Message::Channel(ChannelMessage::Open {
                         channel_id: ch_id,
                         channel_type: ChannelType::AgentForward,
                         ..
-                    })) => {
-                        log::info!("Server opened AgentForward channel {}", ch_id);
-                        let transport_agent = transport_read.clone();
-                        let router_agent = router.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_agent_forward_channel(ch_id, Arc::new(transport_agent), router_agent).await {
-                                log::error!("Agent forward channel {} error: {}", ch_id, e);
-                            }
-                        });
-                    }
+                    })) => agent_channel_opened(ch_id, agent_asked_for, &transport_read, &router),
                     // Route Accept to forwarded/local-forward channel handlers
                     Ok(Message::Channel(ChannelMessage::Accept { channel_id: ch_id, .. })) if ch_id != channel_id => {
                         log::debug!("Routing Accept for channel {} via router", ch_id);
@@ -851,117 +1063,114 @@ impl QsshClient {
             }
         });
         
-        // If not a TTY, use a different approach to avoid immediate EOF
-        let result = if is_tty {
-            // Set up SIGWINCH handler for terminal resize
-            let mut sigwinch = tokio::signal::unix::signal(
+        // Terminal size changes, on a terminal only.
+        let mut sigwinch = if raw_terminal {
+            Some(tokio::signal::unix::signal(
                 tokio::signal::unix::SignalKind::window_change()
-            ).map_err(QsshError::Io)?;
-
-            // Interactive mode - read from stdin
-            loop {
-                tokio::select! {
-                    // Read from stdin and send to server
-                    result = stdin.read(&mut buffer) => {
-                        match result {
-                            Ok(0) => {
-                                break Ok(())
-                            }, // EOF
-                            Ok(n) => {
-                                log::debug!("Sending {} bytes to server", n);
-                                let data_msg = Message::Channel(ChannelMessage::Data {
-                                    channel_id,
-                                    data: buffer[..n].to_vec(),
-                                });
-                                match transport_write.send_message(&data_msg).await {
-                                    Ok(_) => {
-                                    }
-                                    Err(e) => {
-                                        break Err(e);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                log::error!("Stdin error: {}", e);
-                                break Err(e.into());
-                            }
-                        }
-                    }
-
-                    // Receive data from server and write to stdout
-                    Some(data) = rx.recv() => {
-                        // Write data immediately to stdout
-                        if let Err(e) = stdout.write_all(&data).await {
-                            log::error!("Stdout error: {}", e);
-                            break Err(e.into());
-                        }
-                        // Force flush to ensure immediate display
-                        if let Err(e) = stdout.flush().await {
-                            log::error!("Stdout flush error: {}", e);
-                            break Err(e.into());
-                        }
-                    }
-
-                    // Handle terminal resize (SIGWINCH)
-                    _ = sigwinch.recv() => {
-                        if let Some((cols, rows)) = terminal_size() {
-                            log::debug!("Terminal resized to {}x{}", cols, rows);
-                            let resize_msg = Message::Channel(ChannelMessage::WindowChange {
-                                channel_id,
-                                width_chars: cols as u32,
-                                height_chars: rows as u32,
-                                width_pixels: 0,
-                                height_pixels: 0,
-                            });
-                            let _ = transport_write.send_message(&resize_msg).await;
-                        }
-                    }
-                }
-            }
+            ).map_err(QsshError::Io)?)
         } else {
-            // Non-TTY mode but still interactive - handle both input and output
-            log::debug!("Non-TTY mode: handling interactive session");
-            
+            None
+        };
+
+        // Our input to the shell, to its end. One future kept across the
+        // loop below, beside the output: when it waits for room on the
+        // channel, what the shell prints is still shown.
+        //
+        // The end of our input is not the end of the session: the server
+        // is told our input ended and what arrives is shown until the
+        // server ends the session. On a terminal the server passes it on
+        // as Ctrl-D; without one it closes the input of what runs.
+        let input = async {
             loop {
-                tokio::select! {
-                    // Read from stdin and send to server
-                    result = stdin.read(&mut buffer) => {
-                        match result {
-                            Ok(0) => {
-                                break Ok(())
-                            }, // EOF
-                            Ok(n) => {
-                                log::debug!("Sending {} bytes to server", n);
-                                let data_msg = Message::Channel(ChannelMessage::Data {
-                                    channel_id,
-                                    data: buffer[..n].to_vec(),
-                                });
-                                if let Err(e) = transport_write.send_message(&data_msg).await {
-                                    break Err(e);
-                                }
-                            }
-                            Err(e) => {
-                                log::error!("Stdin error: {}", e);
-                                break Err(e.into());
-                            }
-                        }
+                match stdin.read(&mut buffer).await {
+                    Ok(0) => {
+                        let end = Message::Channel(ChannelMessage::Eof { channel_id });
+                        return transport_write.send_message(&end).await;
                     }
-                    
-                    // Receive data from server and write to stdout
-                    Some(data) = rx.recv() => {
-                        if let Err(e) = stdout.write_all(&data).await {
-                            log::error!("Stdout error: {}", e);
-                            break Err(e.into());
-                        }
-                        if let Err(e) = stdout.flush().await {
-                            log::error!("Stdout flush error: {}", e);
-                            break Err(e.into());
-                        }
+                    Ok(n) => {
+                        let data_msg = Message::Channel(ChannelMessage::Data {
+                            channel_id,
+                            data: buffer[..n].to_vec(),
+                        });
+                        transport_write.send_message(&data_msg).await?;
+                    }
+                    Err(e) => {
+                        log::error!("Stdin error: {}", e);
+                        return Err(e.into());
                     }
                 }
             }
         };
-        
+        tokio::pin!(input);
+        let mut stdin_open = true;
+        let result: Result<()> = loop {
+            tokio::select! {
+                // Our input, to the shell.
+                sent = &mut input, if stdin_open => {
+                    stdin_open = false;
+                    if let Err(e) = sent {
+                        break Err(e);
+                    }
+                }
+
+                // What the shell prints, to our output.
+                received = rx.recv() => {
+                    match received {
+                        Some(FromServer::Output(data)) => {
+                            if let Err(e) = stdout.write_all(&data).await {
+                                break Err(e.into());
+                            }
+                            if let Err(e) = stdout.flush().await {
+                                break Err(e.into());
+                            }
+                            transport_write.data_taken(channel_id, data.len()).await;
+                        }
+                        Some(FromServer::ErrorOutput(data)) => {
+                            let _ = stderr.write_all(&data).await;
+                            let _ = stderr.flush().await;
+                            transport_write.data_taken(channel_id, data.len()).await;
+                        }
+                        Some(FromServer::Refused(request, reason)) => {
+                            // No terminal on the other side: ours goes back
+                            // to its ordinary mode, where it echoes, edits
+                            // the line, and Ctrl-D ends the input.
+                            if request == "pty" {
+                                if let Some(settings) = term_settings.take() {
+                                    let _ = termios::tcsetattr(0, termios::TCSANOW, &settings);
+                                }
+                            }
+                            let _ = stderr.write_all(format!("qssh: the server refused: {}\n", reason).as_bytes()).await;
+                            let _ = stderr.flush().await;
+                        }
+                        // The server ended the session: the shell exited,
+                        // or the connection closed. Leave now, whatever the
+                        // keyboard is doing. (Until 0.6.0 this case was not
+                        // handled and the client waited for a key.)
+                        None => break Ok(()),
+                    }
+                }
+
+                // Handle terminal resize (SIGWINCH)
+                _ = async {
+                    match sigwinch.as_mut() {
+                        Some(signal) => { signal.recv().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if let Some((cols, rows)) = terminal_size() {
+                        let resize_msg = Message::Channel(ChannelMessage::WindowChange {
+                            channel_id,
+                            width_chars: cols as u32,
+                            height_chars: rows as u32,
+                            width_pixels: 0,
+                            height_pixels: 0,
+                        });
+                        let _ = transport_write.send_message(&resize_msg).await;
+                    }
+                }
+            }
+        };
+
         // Abort the read task
         read_task.abort();
         
@@ -974,8 +1183,8 @@ impl QsshClient {
         // Close channel
         let close_msg = Message::Channel(ChannelMessage::Close { channel_id });
         let _ = transport.send_message(&close_msg).await;
-        
-        result
+
+        result.map(|()| exit_status.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 
@@ -1035,72 +1244,128 @@ async fn handle_agent_forward_channel(
     transport: Arc<Transport>,
     router: ForwardedChannelRouter,
 ) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
-    let auth_sock = std::env::var("QSSH_AUTH_SOCK")
-        .map_err(|_| QsshError::Connection("QSSH_AUTH_SOCK not set".into()))?;
+    // Whatever goes wrong before the channel is carried, the server is told
+    // (`Close`): it must not wait for an accept that will not come.
+    let refuse = |transport: Arc<Transport>| async move {
+        let _ = transport.send_message(&Message::Channel(ChannelMessage::Close { channel_id })).await;
+    };
 
-    // Accept the channel
+    let Ok(auth_sock) = std::env::var("QSSH_AUTH_SOCK") else {
+        refuse(transport.clone()).await;
+        return Err(QsshError::Connection("QSSH_AUTH_SOCK not set".into()));
+    };
+
+    // Connect to the local agent first: the channel is accepted only if
+    // there is an agent to carry it to.
+    let agent_stream = match UnixStream::connect(&auth_sock).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            refuse(transport.clone()).await;
+            return Err(QsshError::Connection(format!("Failed to connect to local agent: {}", e)));
+        }
+    };
+
+    // Registered before the accept is sent: what the server sends right
+    // after the accept must find its way.
+    let (data_tx, data_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    transport.flow().give_back_by_hand(channel_id);
+    router.register(channel_id, data_tx).await;
+
     let accept = Message::Channel(ChannelMessage::Accept {
         channel_id,
         sender_channel: channel_id,
-        window_size: 1048576,
+        window_size: crate::transport::flow::CHANNEL_WINDOW,
         max_packet_size: 32768,
     });
-    transport.send_message(&accept).await?;
-
-    // Connect to local agent
-    let agent_stream = UnixStream::connect(&auth_sock).await
-        .map_err(|e| QsshError::Connection(format!("Failed to connect to local agent: {}", e)))?;
-
-    let (mut agent_read, mut agent_write) = tokio::io::split(agent_stream);
-
-    // Register with router for incoming channel data
-    let (data_tx, mut data_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
-    router.register(channel_id, data_tx).await;
-
-    // Bridge: channel → agent
-    let transport_to_agent = transport.clone();
-    let chan_to_agent = tokio::spawn(async move {
-        while let Some(data) = data_rx.recv().await {
-            if agent_write.write_all(&data).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Bridge: agent → channel
-    let agent_to_chan = tokio::spawn(async move {
-        let mut buf = vec![0u8; 32768];
-        loop {
-            match agent_read.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    let msg = Message::Channel(ChannelMessage::Data {
-                        channel_id,
-                        data: buf[..n].to_vec(),
-                    });
-                    if transport_to_agent.send_message(&msg).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    // Wait for either direction to finish
-    tokio::select! {
-        _ = chan_to_agent => {}
-        _ = agent_to_chan => {}
+    if let Err(e) = transport.send_message(&accept).await {
+        router.remove(channel_id).await;
+        return Err(e);
     }
 
-    // Cleanup
-    router.remove(channel_id).await;
-    let close = Message::Channel(ChannelMessage::Close { channel_id });
-    let _ = transport.send_message(&close).await;
-
+    crate::port_forward::bridge(agent_stream, (*transport).clone(), channel_id, data_rx, router).await;
     log::debug!("Agent forward channel {} closed", channel_id);
     Ok(())
+}
+
+/// The server opens a channel to our agent. It is carried only if we asked
+/// for agent forwarding on this connection (`qssh -A`); otherwise it is
+/// refused. (Until 0.7.0 it was carried whether we had asked or not: any
+/// server we logged in to could have our agent sign for it.)
+fn agent_channel_opened(channel_id: u32, asked_for: bool, transport: &Transport, router: &ForwardedChannelRouter) {
+    let transport = Arc::new(transport.clone());
+    let router = router.clone();
+    tokio::spawn(async move {
+        if !asked_for {
+            log::warn!(
+                "The server tried to reach our agent (channel {}) and agent forwarding was not asked for: refused",
+                channel_id
+            );
+            let _ = transport.send_message(&Message::Channel(ChannelMessage::Close { channel_id })).await;
+            return;
+        }
+        log::info!("Server opened AgentForward channel {}", channel_id);
+        if let Err(e) = handle_agent_forward_channel(channel_id, transport, router).await {
+            log::error!("Agent forward channel {} error: {}", channel_id, e);
+        }
+    });
+}
+
+#[cfg(test)]
+mod agent_channel_tests {
+    use super::*;
+    use crate::crypto::SymmetricCrypto;
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn pair() -> (Transport, Transport) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted, connected) =
+            tokio::join!(async { listener.accept().await.unwrap().0 }, TcpStream::connect(addr));
+        let (cw, sw) = ([0x11u8; 32], [0x22u8; 32]);
+        let key = |k: &[u8; 32]| SymmetricCrypto::from_shared_secret(k).unwrap();
+        (
+            Transport::new_bidirectional(connected.unwrap(), key(&cw), key(&sw)),
+            Transport::new_bidirectional(accepted, key(&sw), key(&cw)),
+        )
+    }
+
+    /// A server opens a channel to our agent on a connection where agent
+    /// forwarding was not asked for: it is refused, and nothing is carried.
+    /// Until 0.7.0 it was carried: any server we logged in to could have
+    /// our agent sign for it.
+    #[tokio::test]
+    async fn a_server_does_not_reach_our_agent_unless_we_asked() {
+        // An agent is there and would answer: the refusal must come from
+        // not having been asked, not from having nothing to carry to.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = reached.clone();
+        tokio::spawn(async move {
+            if listener.accept().await.is_ok() {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        std::env::set_var("QSSH_AUTH_SOCK", &socket);
+
+        let (ours, servers) = pair().await;
+        let router = ForwardedChannelRouter::new();
+        agent_channel_opened(77, false, &ours, &router);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), servers.receive_message::<Message>())
+            .await
+            .expect("the server was told nothing")
+            .unwrap();
+        assert!(
+            matches!(answer, Message::Channel(ChannelMessage::Close { channel_id: 77 })),
+            "an agent channel nobody asked for was not refused: {:?}",
+            answer
+        );
+        assert!(!router.has_channel(77).await, "the refused channel is still known");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst), "our agent was reached without being asked for");
+        std::env::remove_var("QSSH_AUTH_SOCK");
+    }
 }

@@ -12,6 +12,22 @@ The protocol code does not use OpenSSL, but the crate depends on it on Linux
 
 ---
 
+## Security notice (2026-12-03): upgrade to 0.7.0
+
+**qssh 0.6.0 has defects found by running it on real servers.** Its server
+wrote what a client typed in a shell, passwords included, to the system
+log. Restrictions on a key in `authorized_keys` (`command=`, `from=`,
+`no-pty` and the others) were read and not enforced: a restricted key had
+full access. Two connections of one account shared one entry in the
+server, so the end of one disturbed the other. 0.7.0 (protocol 0.5) fixes
+these. It also gives a command its input and its two outputs, makes file
+copy work for every account, carries forwarded connections whole, and can
+be called the way ssh is, so `git` and `rsync` run over it. It does not
+interoperate with 0.6.0: upgrade servers and clients together. On a 0.6.0
+server that cannot be upgraded at once, set
+`RUST_LOG=info,qssh::shell_handler_thread=warn` in `/etc/qssh/qsshd.env`
+and restart it. Details: [CHANGELOG.md](CHANGELOG.md).
+
 ## Security notice (2026-10-15): upgrade to 0.6.0
 
 **qssh 0.5.0 and earlier have critical security defects.** Certificate login

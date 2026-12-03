@@ -1,35 +1,34 @@
-//! QSCP - Quantum-secure file copy (using SFTP protocol)
+//! qscp: copy files to and from a qssh server.
+//!
+//! The copy runs over the command path (src/copy.rs), as the account, so it
+//! works for every account a login works for. Until 0.6.0 it used the SFTP
+//! subsystem, which a root qsshd refuses to every account but root.
 
 use clap::Parser;
-use qssh::{QsshConfig, PqAlgorithm, QsshClient, HostKeyChecking, security_tiers::SecurityTier};
-use qssh::sftp_client::SftpClient;
-use std::path::Path;
-use tokio::fs;
+use qssh::config::ConfigParser;
+use qssh::copy::{self, Copied};
+use qssh::{security_tiers::SecurityTier, HostKeyChecking, PqAlgorithm, QsshClient, QsshConfig};
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
 #[clap(name = "qscp")]
-#[clap(about = "Quantum-Secure Copy - Transfer files with post-quantum security")]
+#[clap(about = "Copy files to and from a qssh server: qscp [-r] [-p] SOURCE... DESTINATION, one side being [user@]host:path")]
 #[clap(version = env!("CARGO_PKG_VERSION"))]
 struct Args {
-    /// Source file(s)
-    source: Vec<String>,
+    /// The sources, then the destination. Exactly one side is on a server,
+    /// written [user@]host:path (an empty path is the home directory)
+    #[clap(required = true, num_args = 2.., value_name = "PATH")]
+    paths: Vec<String>,
 
-    /// Destination
-    destination: String,
+    /// Port to connect to (default: the Port of ~/.qssh/config, else 22222)
+    #[clap(short = 'P', long)]
+    port: Option<u16>,
 
-    /// Port to connect to
-    #[clap(short = 'P', long, default_value = "22222")]
-    port: u16,
-
-    /// Enable QKD
-    #[clap(long)]
-    qkd: bool,
-
-    /// Recursive copy
+    /// Copy directories with everything in them (links are not followed)
     #[clap(short, long)]
     recursive: bool,
 
-    /// Preserve attributes
+    /// Give the copies the permissions and modification times of the files
     #[clap(short, long)]
     preserve: bool,
 
@@ -37,9 +36,13 @@ struct Args {
     #[clap(short, long)]
     verbose: bool,
 
-    /// Show progress
+    /// Say what was copied
     #[clap(long)]
     progress: bool,
+
+    /// No effect, kept so that old command lines still run
+    #[clap(long, hide = true)]
+    qkd: bool,
 
     /// What to do when the server's host key is not in known_hosts yet:
     /// `yes` refuses, `ask` asks on the terminal (the default), `accept-new`
@@ -49,218 +52,151 @@ struct Args {
 
     /// known_hosts file (default: ~/.qssh/known_hosts)
     #[clap(long = "known-hosts", value_name = "PATH")]
-    known_hosts: Option<std::path::PathBuf>,
+    known_hosts: Option<PathBuf>,
 }
+
+type Failure = Box<dyn std::error::Error>;
 
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+    let level = if args.verbose { "debug" } else { "warn" };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
+        .target(env_logger::Target::Stderr)
+        .init();
 
-    // Initialize logging
-    if args.verbose {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug"))
-            .target(env_logger::Target::Stderr)
-            .init();
-    } else {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
-            .target(env_logger::Target::Stderr)
-            .init();
-    }
-
-    // Parse source and destination
-    let result = if args.destination.contains(':') {
-        upload_files(&args).await
-    } else if args.source.iter().any(|s| s.contains(':')) {
-        download_files(&args).await
-    } else {
-        eprintln!("Error: Either source or destination must be remote (user@host:path)");
-        std::process::exit(1);
-    };
-
-    if let Err(e) = result {
-        eprintln!("Transfer failed: {}", e);
-        std::process::exit(1);
+    match run(&args).await {
+        Ok(copied) => {
+            for line in &copied.skipped {
+                eprintln!("qscp: left out: {line}");
+            }
+            if args.progress || args.verbose {
+                eprintln!("qscp: {} file(s), {} bytes", copied.files, copied.bytes);
+            }
+        }
+        Err(e) => {
+            eprintln!("qscp: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
-fn make_config(host: &str, username: String, args: &Args) -> QsshConfig {
-    let port = args.port;
-    let qkd = args.qkd;
+async fn run(args: &Args) -> Result<Copied, Failure> {
+    let (sources, destination) = args.paths.split_at(args.paths.len() - 1);
+    let destination = &destination[0];
+    let remote_sources: Vec<_> = sources.iter().map(|s| copy::parse_remote_spec(s)).collect();
+
+    match copy::parse_remote_spec(destination) {
+        Some((user, host, path)) => {
+            if remote_sources.iter().any(|s| s.is_some()) {
+                return Err("both sides are on a server: one side must be local".into());
+            }
+            let mut client = connect(args, user, &host).await?;
+            let result = upload(args, &client, sources, &path).await;
+            let _ = client.disconnect().await;
+            result
+        }
+        None => {
+            if remote_sources.iter().any(|s| s.is_none()) {
+                return Err("neither side is on a server: write one as [user@]host:path \
+                            (a local name with a colon before any slash is written ./name)"
+                    .into());
+            }
+            let local = Path::new(destination);
+            if sources.len() > 1 && !local.is_dir() {
+                return Err(format!("{destination} must be a directory to receive several sources").into());
+            }
+            let mut total = Copied::default();
+            for (user, host, path) in remote_sources.into_iter().flatten() {
+                let mut client = connect(args, user, &host).await?;
+                let result = download(args, &client, &path, local).await;
+                let _ = client.disconnect().await;
+                add(&mut total, result?);
+            }
+            Ok(total)
+        }
+    }
+}
+
+fn add(total: &mut Copied, more: Copied) {
+    total.files += more.files;
+    total.bytes += more.bytes;
+    total.skipped.extend(more.skipped);
+}
+
+async fn upload(args: &Args, client: &QsshClient, sources: &[String], remote: &str) -> Result<Copied, Failure> {
+    let mut total = Copied::default();
+    if sources.len() > 1 && !copy::remote_is_dir(client, remote).await? {
+        return Err(format!("{remote} must be a directory on the server to receive several sources").into());
+    }
+    for source in sources {
+        let path = Path::new(source);
+        let kind = tokio::fs::metadata(path).await.map_err(|e| format!("{source}: {e}"))?;
+        if kind.is_dir() {
+            if !args.recursive {
+                return Err(format!("{source} is a directory: use -r to copy it with what it holds").into());
+            }
+            add(&mut total, copy::upload_tree(client, path, remote, args.preserve).await?);
+        } else {
+            total.bytes += copy::upload_file(client, path, remote, args.preserve).await?;
+            total.files += 1;
+        }
+        if args.progress {
+            eprintln!("qscp: {source} copied");
+        }
+    }
+    Ok(total)
+}
+
+async fn download(args: &Args, client: &QsshClient, remote: &str, local: &Path) -> Result<Copied, Failure> {
+    let mut total = Copied::default();
+    if copy::remote_is_dir(client, remote).await? {
+        if !args.recursive {
+            return Err(format!("{remote} is a directory on the server: use -r to copy it with what it holds").into());
+        }
+        add(&mut total, copy::download_tree(client, remote, local, args.preserve).await?);
+    } else {
+        total.bytes += copy::download_file(client, remote, local, args.preserve).await?;
+        total.files += 1;
+    }
+    if args.progress {
+        eprintln!("qscp: {remote} copied");
+    }
+    Ok(total)
+}
+
+/// Connect as `qssh` does: the command line first, then the host's entry in
+/// ~/.qssh/config (HostName, Port, User, host key policy), then defaults.
+async fn connect(args: &Args, user: Option<String>, host: &str) -> Result<QsshClient, Failure> {
+    let config_parser = ConfigParser::load_default().unwrap_or_else(|_| ConfigParser::parse("").unwrap());
+    let host_config = config_parser.get_host_config(host);
+    let username = user.or(host_config.user.clone()).unwrap_or_else(whoami::username);
+    let port = args.port.or(host_config.port).unwrap_or(22222);
+    let address = host_config.hostname.clone().unwrap_or_else(|| host.to_string());
     let strict_host_key_checking = match args.strict_host_key_checking.as_deref() {
-        Some(value) => HostKeyChecking::parse(value).unwrap_or_else(|| {
-            eprintln!("Error: --strict-host-key-checking takes yes, ask or accept-new");
-            std::process::exit(1);
-        }),
-        None => HostKeyChecking::Ask,
+        Some(value) => HostKeyChecking::parse(value)
+            .ok_or("--strict-host-key-checking takes yes, ask or accept-new")?,
+        None => host_config.strict_host_key_checking.unwrap_or(HostKeyChecking::Ask),
     };
-    QsshConfig {
-        server: format!("{}:{}", host, port),
+    let config = QsshConfig {
+        server: format!("{address}:{port}"),
         username,
         password: None,
         port_forwards: vec![],
-        use_qkd: qkd,
+        use_qkd: false,
         qkd_endpoint: None,
         qkd_cert_path: None,
         qkd_key_path: None,
         qkd_ca_path: None,
         pq_algorithm: PqAlgorithm::Falcon512,
-        kex_algorithm: qssh::KexAlgorithm::default(),
+        kex_algorithm: host_config.kex_algorithm.unwrap_or_default(),
         key_rotation_interval: 3600,
         security_tier: SecurityTier::default(),
         quantum_native: true,
         strict_host_key_checking,
-        known_hosts_file: args.known_hosts.clone(),
-    }
-}
-
-async fn upload_files(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    let (remote, remote_path) = parse_remote(&args.destination)?;
-    let (username, host) = parse_user_host(&remote)?;
-
-    let config = make_config(&host, username, args);
-    let mut client = QsshClient::new(config);
-    client.connect().await?;
-
-    // Open SFTP session
-    let transport = client.transport()
-        .ok_or("Not connected")?
-        .clone();
-    let mut sftp = SftpClient::connect(transport).await?;
-
-    for source in &args.source {
-        let path = Path::new(source);
-        if path.is_file() {
-            upload_file(&mut sftp, path, &remote_path, args.progress).await?;
-        } else if path.is_dir() && args.recursive {
-            upload_directory(&mut sftp, &client, path, &remote_path, args.progress).await?;
-        } else if path.is_dir() {
-            eprintln!("Skipping {}: is a directory (use -r for recursive)", source);
-        } else {
-            eprintln!("Skipping {}: not a regular file", source);
-        }
-    }
-
-    sftp.close().await?;
-    client.disconnect().await?;
-    Ok(())
-}
-
-async fn download_files(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    let remote_source = args.source.iter()
-        .find(|s| s.contains(':'))
-        .ok_or("No remote source found")?;
-
-    let (remote, remote_path) = parse_remote(remote_source)?;
-    let (username, host) = parse_user_host(&remote)?;
-
-    let config = make_config(&host, username, args);
-    let mut client = QsshClient::new(config);
-    client.connect().await?;
-
-    let transport = client.transport()
-        .ok_or("Not connected")?
-        .clone();
-    let mut sftp = SftpClient::connect(transport).await?;
-
-    download_file(&mut sftp, &remote_path, &args.destination, args.progress).await?;
-
-    sftp.close().await?;
-    client.disconnect().await?;
-    Ok(())
-}
-
-async fn upload_file(
-    sftp: &mut SftpClient,
-    local_path: &Path,
-    remote_path: &str,
-    show_progress: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let metadata = fs::metadata(local_path).await?;
-    let file_size = metadata.len();
-
-    if show_progress {
-        eprintln!("Uploading {} ({} bytes)", local_path.display(), file_size);
-    }
-
-    let contents = fs::read(local_path).await?;
-
-    // If remote_path ends with /, append the filename
-    let dest = if remote_path.ends_with('/') {
-        let name = local_path.file_name()
-            .ok_or("No filename")?
-            .to_string_lossy();
-        format!("{}{}", remote_path, name)
-    } else {
-        remote_path.to_string()
+        known_hosts_file: args.known_hosts.clone().or(host_config.user_known_hosts_file.clone()),
     };
-
-    sftp.upload(&contents, &dest).await?;
-
-    if show_progress {
-        eprintln!("Upload complete: {} -> {} ({} bytes)", local_path.display(), dest, file_size);
-    }
-
-    Ok(())
-}
-
-async fn download_file(
-    sftp: &mut SftpClient,
-    remote_path: &str,
-    local_path: &str,
-    show_progress: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if show_progress {
-        eprintln!("Downloading {} to {}", remote_path, local_path);
-    }
-
-    let contents = sftp.download(remote_path).await?;
-    fs::write(local_path, &contents).await?;
-
-    if show_progress {
-        eprintln!("Download complete: {} ({} bytes)", local_path, contents.len());
-    }
-
-    Ok(())
-}
-
-async fn upload_directory(
-    sftp: &mut SftpClient,
-    client: &QsshClient,
-    local_path: &Path,
-    remote_path: &str,
-    show_progress: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // Create remote directory via exec (SFTP mkdir not yet wired)
-    client.exec(&format!("mkdir -p {}", remote_path)).await?;
-
-    let mut entries = fs::read_dir(local_path).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        let name = entry.file_name();
-        let remote_file = format!("{}/{}", remote_path, name.to_string_lossy());
-
-        if path.is_file() {
-            upload_file(sftp, &path, &remote_file, show_progress).await?;
-        } else if path.is_dir() {
-            Box::pin(upload_directory(sftp, client, &path, &remote_file, show_progress)).await?;
-        }
-    }
-
-    Ok(())
-}
-
-fn parse_remote(spec: &str) -> Result<(String, String), Box<dyn std::error::Error>> {
-    let parts: Vec<&str> = spec.rsplitn(2, ':').collect();
-    if parts.len() != 2 {
-        return Err("Invalid remote specification".into());
-    }
-    Ok((parts[1].to_string(), parts[0].to_string()))
-}
-
-fn parse_user_host(remote: &str) -> Result<(String, String), Box<dyn std::error::Error>> {
-    let parts: Vec<&str> = remote.split('@').collect();
-    if parts.len() != 2 {
-        return Err("Invalid user@host format".into());
-    }
-    Ok((parts[0].to_string(), parts[1].to_string()))
+    let mut client = QsshClient::new(config);
+    client.connect().await.map_err(|e| format!("{address}:{port}: {e}"))?;
+    Ok(client)
 }

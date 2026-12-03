@@ -63,10 +63,18 @@ impl PtyThread {
     
     /// Start blocking I/O threads for PTY
     /// Takes ownership and consumes self to prevent Drop from being called
-    /// Returns (tx_to_pty, rx_from_pty, slave_fd) - caller owns slave_fd
-    pub fn start_threads(mut self) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>, RawFd) {
-        let (tx_to_pty, mut rx_to_pty) = mpsc::channel::<Vec<u8>>(256);
+    /// Returns (tx_to_pty, rx_from_pty, slave_fd, written) - caller owns slave_fd
+    ///
+    /// The queue to the terminal has no limit of its own: the session never
+    /// waits to put what the client typed into it. Its bound is the
+    /// channel's window. Each entry says whether its bytes came from the
+    /// client (`true`); when those have really been written to the terminal
+    /// their count comes out of `written`, and that is when the client is
+    /// given the room back.
+    pub fn start_threads(mut self) -> (ToPty, mpsc::Receiver<Vec<u8>>, RawFd, mpsc::UnboundedReceiver<usize>) {
+        let (tx_to_pty, mut rx_to_pty) = mpsc::unbounded_channel::<(Vec<u8>, bool)>();
         let (tx_from_pty, rx_from_pty) = mpsc::channel::<Vec<u8>>(256);
+        let (written_tx, written_rx) = mpsc::unbounded_channel::<usize>();
         
         let master_fd = self.master_fd;
         let slave_fd = self.slave_fd;
@@ -80,18 +88,21 @@ impl PtyThread {
         std::thread::spawn(move || {
             log::debug!("PTY write thread started");
             let mut master = unsafe { std::fs::File::from_raw_fd(master_fd_write) };
-            while let Some(data) = rx_to_pty.blocking_recv() {
-                log::debug!("PTY write thread received {} bytes to write: {:?}", 
-                    data.len(), String::from_utf8_lossy(&data));
-                if let Err(e) = master.write_all(&data) {
-                    log::error!("PTY write error: {}", e);
+            let mut writable = true;
+            while let Some((data, from_client)) = rx_to_pty.blocking_recv() {
+                log::trace!("PTY write thread: {} bytes", data.len());
+                if writable {
+                    if let Err(e) = master.write_all(&data).and_then(|_| master.flush()) {
+                        // The terminal is gone. What still comes is thrown
+                        // away, and still counted: the client must not wait
+                        // for room that would never come back.
+                        log::debug!("PTY write error: {}", e);
+                        writable = false;
+                    }
+                }
+                if from_client && written_tx.send(data.len()).is_err() {
                     break;
                 }
-                if let Err(e) = master.flush() {
-                    log::error!("PTY flush error: {}", e);
-                    break;
-                }
-                log::debug!("PTY write thread successfully wrote {} bytes", data.len());
             }
             log::debug!("PTY write thread exiting");
         });
@@ -130,9 +141,13 @@ impl PtyThread {
         // Return slave_fd to be closed by the shell when it exits
         // We don't close it here as the shell process is using it
         
-        (tx_to_pty, rx_from_pty, slave_fd)
+        (tx_to_pty, rx_from_pty, slave_fd, written_rx)
     }
 }
+
+/// The queue of bytes for a terminal: the bytes, and whether they came from
+/// the client (and so count against the channel's window).
+pub type ToPty = mpsc::UnboundedSender<(Vec<u8>, bool)>;
 
 impl Drop for PtyThread {
     fn drop(&mut self) {

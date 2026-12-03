@@ -522,7 +522,7 @@ impl QuantumTransport {
 /// Implement unified transport trait for quantum transport
 #[async_trait::async_trait]
 impl crate::transport::QsshTransport for QuantumTransport {
-    async fn send_message<T: serde::Serialize + Send + Sync>(&self, message: &T) -> Result<()> {
+    async fn send_message<T: serde::Serialize + Send + Sync + 'static>(&self, message: &T) -> Result<()> {
         self.send_message(message).await
     }
 

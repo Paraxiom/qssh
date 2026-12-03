@@ -34,9 +34,11 @@ async fn main() {
 
     let manager = PasswordAuthManager::new(PathBuf::from(&password_file));
 
-    // Load existing passwords
+    // Load existing passwords. If they cannot be read, nothing is written:
+    // saving would replace the file with what was read of it.
     if let Err(e) = manager.load_passwords().await {
-        eprintln!("Warning: Failed to load existing passwords: {}", e);
+        eprintln!("qssh-passwd: {}", e);
+        std::process::exit(2);
     }
 
     if args.check {
@@ -62,10 +64,14 @@ async fn main() {
             }
         }
     } else if args.delete {
-        // Delete user password by setting empty entry
-        match manager.set_password(&args.username, "").await {
-            Ok(()) => {
+        // The entry is taken out of the file. (Until 0.7.0 this stored
+        // the empty password instead.)
+        match manager.remove_password(&args.username).await {
+            Ok(true) => {
                 println!("Password deleted for user {}", args.username);
+            }
+            Ok(false) => {
+                println!("User {} had no password", args.username);
             }
             Err(e) => {
                 eprintln!("Failed to delete password: {}", e);

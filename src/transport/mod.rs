@@ -18,6 +18,7 @@ use std::any::Any;
 use zeroize::Zeroize;
 
 pub mod channel;
+pub mod flow;
 pub mod protocol;
 pub mod quantum_resistant;
 
@@ -29,7 +30,7 @@ pub use quantum_resistant::*;
 #[async_trait::async_trait]
 pub trait QsshTransport: Send + Sync {
     /// Send a message
-    async fn send_message<T: serde::Serialize + Send + Sync>(&self, message: &T) -> Result<()>;
+    async fn send_message<T: serde::Serialize + Send + Sync + 'static>(&self, message: &T) -> Result<()>;
 
     /// Receive a message
     async fn receive_message<T: for<'de> serde::Deserialize<'de> + 'static>(&self) -> Result<T>;
@@ -140,7 +141,7 @@ impl MockTransport {
 
 #[async_trait::async_trait]
 impl QsshTransport for MockTransport {
-    async fn send_message<T: serde::Serialize + Send + Sync>(&self, message: &T) -> Result<()> {
+    async fn send_message<T: serde::Serialize + Send + Sync + 'static>(&self, message: &T) -> Result<()> {
         let payload = bincode::serialize(message)
             .map_err(|e| QsshError::Protocol(format!("Serialization failed: {}", e)))?;
         let _ = self.send_raw_message(&payload).await?;
@@ -255,9 +256,20 @@ struct RekeyState {
 /// whichever task owns the reader, so a rekey never needs a second reader
 /// and can never steal a data frame. New keys come from a fresh ML-KEM-1024
 /// encapsulation, chained to the previous epoch through an HKDF salt.
+/// The reading half of a connection, with what has been read of a frame
+/// that is not whole yet. It stays here between two reads, so a reader that
+/// is dropped while it waits (a `select!` that moves on, a task that is
+/// aborted) loses nothing: the next reader goes on from the same place.
+/// Until 0.7.0 such a reader left the connection in the middle of a frame,
+/// and everything after it was unreadable.
+struct FrameReader {
+    half: OwnedReadHalf,
+    pending: Vec<u8>,
+}
+
 #[derive(Clone)]
 pub struct Transport {
-    reader: Arc<Mutex<OwnedReadHalf>>,
+    reader: Arc<Mutex<FrameReader>>,
     writer: Arc<Mutex<OwnedWriteHalf>>,
     send_crypto: Arc<RwLock<SymmetricCrypto>>,
     recv_crypto: Arc<RwLock<SymmetricCrypto>>,
@@ -273,6 +285,8 @@ pub struct Transport {
     epoch_secret: Arc<Mutex<[u8; 32]>>,
     /// In-flight rekey, if any.
     rekey: Arc<Mutex<RekeyState>>,
+    /// The window of each channel (see [`flow`]).
+    flow: flow::Flow,
 }
 
 impl Transport {
@@ -281,7 +295,7 @@ impl Transport {
         let (reader, writer) = stream.into_split();
         let default_recv_crypto = SymmetricCrypto::from_shared_secret(&[0u8; 32])?;
         Ok(Self {
-            reader: Arc::new(Mutex::new(reader)),
+            reader: Arc::new(Mutex::new(FrameReader { half: reader, pending: Vec::new() })),
             writer: Arc::new(Mutex::new(writer)),
             send_crypto: Arc::new(RwLock::new(crypto)),
             recv_crypto: Arc::new(RwLock::new(default_recv_crypto)),
@@ -298,6 +312,7 @@ impl Transport {
             ))),
             epoch_secret: Arc::new(Mutex::new([0u8; 32])),
             rekey: Arc::new(Mutex::new(RekeyState::default())),
+            flow: flow::Flow::new(),
         })
     }
 
@@ -309,7 +324,7 @@ impl Transport {
     ) -> Self {
         let (reader, writer) = stream.into_split();
         Self {
-            reader: Arc::new(Mutex::new(reader)),
+            reader: Arc::new(Mutex::new(FrameReader { half: reader, pending: Vec::new() })),
             writer: Arc::new(Mutex::new(writer)),
             send_crypto: Arc::new(RwLock::new(send_crypto)),
             recv_crypto: Arc::new(RwLock::new(recv_crypto)),
@@ -326,23 +341,125 @@ impl Transport {
             ))),
             epoch_secret: Arc::new(Mutex::new([0u8; 32])),
             rekey: Arc::new(Mutex::new(RekeyState::default())),
+            flow: flow::Flow::new(),
         }
     }
 
-    /// Send an encrypted message
-    pub async fn send_message<T: Serialize>(&self, message: &T) -> Result<()> {
+    /// Send an encrypted message.
+    ///
+    /// Channel data (`Data`, `ExtendedData`) goes out only as the channel's
+    /// window allows (see [`flow`]): this waits for room, and sends the data
+    /// in several messages if the room comes in pieces. Do not send channel
+    /// data from the task that reads the connection: the room it would wait
+    /// for arrives through that task.
+    pub async fn send_message<T: Serialize + 'static>(&self, message: &T) -> Result<()> {
+        if let Some(Message::Channel(channel_message)) = (message as &dyn Any).downcast_ref::<Message>() {
+            match channel_message {
+                ChannelMessage::Data { channel_id, data } if !data.is_empty() => {
+                    return self.send_channel_data(*channel_id, data, false, message).await;
+                }
+                ChannelMessage::ExtendedData { channel_id, data } if !data.is_empty() => {
+                    return self.send_channel_data(*channel_id, data, true, message).await;
+                }
+                ChannelMessage::Open { channel_id, .. } => self.flow.opened(*channel_id),
+                ChannelMessage::Close { channel_id } => {
+                    let sent = self.send_frame(message).await;
+                    self.flow.closed(*channel_id);
+                    return sent;
+                }
+                _ => {}
+            }
+        }
+        self.send_frame(message).await
+    }
+
+    /// Send channel data inside the channel's window. Data for a channel
+    /// that is closed has nowhere to go and is dropped: that is not an
+    /// error of the connection.
+    async fn send_channel_data<T: Serialize>(
+        &self,
+        channel_id: u32,
+        data: &[u8],
+        extended: bool,
+        whole: &T,
+    ) -> Result<()> {
+        let mut rest = data;
+        while !rest.is_empty() {
+            let n = match self.flow.room(channel_id, rest.len()).await {
+                flow::Room::Bytes(n) => n,
+                flow::Room::Closed => return Ok(()),
+                flow::Room::Over => {
+                    return Err(QsshError::Connection("the connection is over".into()));
+                }
+            };
+            if n == data.len() {
+                // The usual case: all of it at once, as it was given.
+                return self.send_frame(whole).await;
+            }
+            let part = rest[..n].to_vec();
+            let part = if extended {
+                ChannelMessage::ExtendedData { channel_id, data: part }
+            } else {
+                ChannelMessage::Data { channel_id, data: part }
+            };
+            self.send_frame(&Message::Channel(part)).await?;
+            rest = &rest[n..];
+        }
+        Ok(())
+    }
+
+    /// The consumer of a channel declared with
+    /// [`flow::Flow::give_back_by_hand`] has taken `bytes` of its data
+    /// (written them where they go). The other side is given the room back
+    /// when enough has been taken.
+    pub async fn data_taken(&self, channel_id: u32, bytes: usize) {
+        if let Some(back) = self.flow.taken(channel_id, bytes) {
+            let _ = self
+                .send_frame(&Message::Channel(ChannelMessage::WindowAdjust { channel_id, bytes_to_add: back }))
+                .await;
+        }
+    }
+
+    /// As [`Transport::data_taken`], for data thrown away by the task that
+    /// reads the connection (which must not wait for the writer).
+    pub fn data_dropped(&self, channel_id: u32, bytes: usize) {
+        if let Some(back) = self.flow.taken(channel_id, bytes) {
+            self.give_back(channel_id, back);
+        }
+    }
+
+    /// The windows of this connection's channels.
+    pub fn flow(&self) -> &flow::Flow {
+        &self.flow
+    }
+
+    /// Serialize and write one message, whatever it is.
+    ///
+    /// The frame is written by a task of its own, to its end. So a caller
+    /// that is dropped while it waits (a `select!` that moves on, a task
+    /// that is aborted) cannot leave half a frame on the connection, and a
+    /// caller that is not being polled cannot sit on the writer while
+    /// others wait for it. Until 0.7.0 the caller wrote the frame itself:
+    /// dropped at the wrong moment it cut the frame, and everything after
+    /// it was unreadable for the other side.
+    async fn send_frame<T: Serialize>(&self, message: &T) -> Result<()> {
         log::trace!("Transport: sending message");
         let plaintext = bincode::serialize(message)
             .map_err(|e| QsshError::Protocol(format!("Serialization failed: {}", e)))?;
         if plaintext.len() > MAX_MESSAGE_SIZE {
             return Err(QsshError::Protocol("Message too large".into()));
         }
-        // The writer lock is taken FIRST and held through sequencing, encryption
-        // and the write, so a key switch (which also takes it) can never
-        // interleave with a frame sequenced or encrypted under the previous
-        // epoch.
-        let mut writer = self.writer.lock().await;
-        self.write_frame_locked(&mut writer, plaintext).await
+        let transport = self.clone();
+        tokio::spawn(async move {
+            // The writer lock is taken FIRST and held through sequencing,
+            // encryption and the write, so a key switch (which also takes
+            // it) can never interleave with a frame sequenced or encrypted
+            // under the previous epoch.
+            let mut writer = transport.writer.lock().await;
+            transport.write_frame_locked(&mut writer, plaintext).await
+        })
+        .await
+        .map_err(|_| QsshError::Connection("the task writing to the connection was lost".into()))?
     }
 
     /// Compress, sequence, encrypt and write one frame. The caller holds `writer`.
@@ -390,7 +507,21 @@ impl Transport {
     /// In-band rekey control frames (`RekeyInit`, `RekeyReply`, `NewKeys`) are
     /// consumed here and never returned to the caller, so the task that owns
     /// the reader drives the rekey and no data frame can be lost to it.
+    ///
+    /// So are the messages of flow control (see [`flow`]): room given back
+    /// by the other side is counted here, data for a closed channel is
+    /// dropped here, and data beyond a channel's window ends the
+    /// connection.
     pub async fn receive_message<T: for<'de> Deserialize<'de> + 'static>(&self) -> Result<T> {
+        let received = self.receive_counted().await;
+        if received.is_err() {
+            // Nothing more will come: whoever waits for room must know.
+            self.flow.over();
+        }
+        received
+    }
+
+    async fn receive_counted<T: for<'de> Deserialize<'de> + 'static>(&self) -> Result<T> {
         let mut reader = self.reader.lock().await;
         loop {
             let plaintext = self.read_frame_locked(&mut reader).await?;
@@ -410,7 +541,37 @@ impl Transport {
                         self.handle_new_keys().await?;
                         continue;
                     }
+                    Message::Channel(ChannelMessage::WindowAdjust { channel_id, bytes_to_add }) => {
+                        self.flow.given(channel_id, bytes_to_add);
+                        continue;
+                    }
                     other => {
+                        if let Message::Channel(channel_message) = &other {
+                            match channel_message {
+                                ChannelMessage::Data { channel_id, data }
+                                | ChannelMessage::ExtendedData { channel_id, data } => {
+                                    if data.is_empty() {
+                                        // Says nothing and would cost no
+                                        // room: never queued.
+                                        continue;
+                                    }
+                                    match self.flow.arrived(*channel_id, data.len()) {
+                                        flow::Arrived::Deliver(None) => {}
+                                        flow::Arrived::Deliver(Some(back)) => self.give_back(*channel_id, back),
+                                        flow::Arrived::Drop => continue,
+                                        flow::Arrived::Refuse => {
+                                            return Err(QsshError::Protocol(format!(
+                                                "the other side sent more on channel {} than its window allows",
+                                                channel_id
+                                            )));
+                                        }
+                                    }
+                                }
+                                ChannelMessage::Open { channel_id, .. } => self.flow.opened(*channel_id),
+                                ChannelMessage::Close { channel_id } => self.flow.closed(*channel_id),
+                                _ => {}
+                            }
+                        }
                         let boxed: Box<dyn Any> = Box::new(other);
                         return boxed
                             .downcast::<T>()
@@ -424,23 +585,60 @@ impl Transport {
         }
     }
 
+    /// Give room back on a channel, from the task that reads the
+    /// connection. The message is sent by a task of its own: the reader
+    /// must never wait for the connection's writer, which may itself be
+    /// waiting for the other side to read.
+    fn give_back(&self, channel_id: u32, bytes: u32) {
+        let transport = self.clone();
+        tokio::spawn(async move {
+            let _ = transport
+                .send_frame(&Message::Channel(ChannelMessage::WindowAdjust { channel_id, bytes_to_add: bytes }))
+                .await;
+        });
+    }
+
     /// Read, decrypt, sequence-check and decompress one frame. The caller holds `reader`.
-    async fn read_frame_locked(&self, reader: &mut OwnedReadHalf) -> Result<Vec<u8>> {
-        let mut length_bytes = [0u8; 4];
-        log::trace!("Transport: attempting to read 4 bytes for frame length");
-        reader.read_exact(&mut length_bytes).await.map_err(|e| {
-            log::error!("Transport: failed to read frame length: {}", e);
-            QsshError::Io(e)
-        })?;
-        let frame_length = u32::from_be_bytes(length_bytes) as usize;
-        if frame_length > MAX_MESSAGE_SIZE {
-            return Err(QsshError::Protocol("Frame too large".into()));
-        }
-        if frame_length < 12 {
-            return Err(QsshError::Protocol("Frame too short".into()));
-        }
-        let mut frame = vec![0u8; frame_length];
-        reader.read_exact(&mut frame).await.map_err(QsshError::Io)?;
+    ///
+    /// Dropping this while it waits loses nothing: what was read of a
+    /// frame stays in `reader.pending`, and a whole frame is taken out of
+    /// it only when nothing is left to wait for.
+    async fn read_frame_locked(&self, reader: &mut FrameReader) -> Result<Vec<u8>> {
+        // 1. Until a whole frame is there.
+        let frame_length = loop {
+            if reader.pending.len() >= 4 {
+                let mut length_bytes = [0u8; 4];
+                length_bytes.copy_from_slice(&reader.pending[..4]);
+                let frame_length = u32::from_be_bytes(length_bytes) as usize;
+                if frame_length > MAX_MESSAGE_SIZE {
+                    return Err(QsshError::Protocol("Frame too large".into()));
+                }
+                if frame_length < 12 {
+                    return Err(QsshError::Protocol("Frame too short".into()));
+                }
+                if reader.pending.len() >= 4 + frame_length {
+                    break frame_length;
+                }
+            }
+            if reader.pending.capacity() - reader.pending.len() < 4096 {
+                reader.pending.reserve(64 * 1024);
+            }
+            let n = reader.half.read_buf(&mut reader.pending).await.map_err(|e| {
+                log::debug!("Transport: failed to read from the connection: {}", e);
+                QsshError::Io(e)
+            })?;
+            if n == 0 {
+                return Err(QsshError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the connection was closed",
+                )));
+            }
+        };
+        let mut seq_lock = self.recv_sequence.lock().await;
+        let mut comp = self.recv_compression.lock().await;
+
+        // 2. From here to the return nothing waits.
+        let frame: Vec<u8> = reader.pending.drain(..4 + frame_length).skip(4).collect();
         let (nonce, ciphertext) = frame.split_at(12);
         let authenticated_data = {
             let crypto = self
@@ -458,23 +656,15 @@ impl Transport {
                 .try_into()
                 .map_err(|_| QsshError::Protocol("Invalid sequence number format".into()))?,
         );
-        let expected_seq = {
-            let mut seq_lock = self.recv_sequence.lock().await;
-            let current = *seq_lock;
-            *seq_lock += 1;
-            current
-        };
+        let expected_seq = *seq_lock;
+        *seq_lock += 1;
         if received_seq != expected_seq {
             return Err(QsshError::Protocol(format!(
                 "Invalid sequence number: expected {}, got {}",
                 expected_seq, received_seq
             )));
         }
-        let plaintext = {
-            let mut comp = self.recv_compression.lock().await;
-            comp.decompress(plaintext)?
-        };
-        Ok(plaintext)
+        comp.decompress(plaintext)
     }
 
     /// Enable compression on this transport (called after handshake negotiation)
@@ -650,6 +840,7 @@ impl Transport {
 
     /// Close the transport
     pub async fn close(&self) -> Result<()> {
+        self.flow.over();
         let mut writer = self.writer.lock().await;
         writer.shutdown().await.map_err(QsshError::Io)?;
         Ok(())
@@ -659,7 +850,7 @@ impl Transport {
 /// Implement unified transport trait for classical transport
 #[async_trait::async_trait]
 impl QsshTransport for Transport {
-    async fn send_message<T: serde::Serialize + Send + Sync>(&self, message: &T) -> Result<()> {
+    async fn send_message<T: serde::Serialize + Send + Sync + 'static>(&self, message: &T) -> Result<()> {
         self.send_message(message).await
     }
 

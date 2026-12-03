@@ -1,0 +1,76 @@
+#!/bin/sh
+# qssh-guard-mail: the notify program of qssh-guard, by mail.
+#
+#   Notify /usr/local/bin/qssh-guard-mail operator@example.org
+#
+# qssh-guard runs it once at a stop, after the server is down, with
+#   QSSH_GUARD_RULE    the rule that tripped (a fixed word)
+#   QSSH_GUARD_REASON  one sentence (it may quote a log line)
+#   QSSH_GUARD_MARKER  the path of the stop marker
+#
+# It hands one message to the machine's own mailer: `msmtp -t` when msmtp is
+# installed, else `sendmail -t`. It holds no password and speaks to no
+# server itself: where the mail goes out, and as whom, is the mailer's
+# configuration (/etc/msmtprc, for example).
+#
+# Whatever the mailer answers, the notice is also appended to
+# /var/log/qssh-guard-notices.log, so a mail that could not be sent is not a
+# notice that is lost. When no mail was sent, the line says so, and this
+# program ends with status 1: qssh-guard then writes that in the journal.
+#
+# What comes from the log (the reason, the marker's lines) goes in the BODY
+# only. The subject holds the host's name and the rule, nothing a stranger
+# typed. qssh-guard has already removed every control character from them.
+set -u
+[ $# -eq 1 ] || { echo "usage: qssh-guard-mail RECIPIENT" >&2; exit 2; }
+TO=$1
+case "$TO" in
+    *[!A-Za-z0-9@._+-]* | "" | *@*@* | @* | *@) echo "qssh-guard-mail: not a plain mail address" >&2; exit 2 ;;
+    *@*) ;;
+    *) echo "qssh-guard-mail: not a plain mail address" >&2; exit 2 ;;
+esac
+
+HOST=$(hostname 2>/dev/null || echo unknown-host)
+WHEN=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+RULE=$(printf '%s' "${QSSH_GUARD_RULE:-unknown}" | tr -cd 'a-z-' | cut -c1-32)
+REASON=${QSSH_GUARD_REASON:-no reason was given}
+MARKER=${QSSH_GUARD_MARKER:-}
+NOTICES=${QSSH_GUARD_NOTICES:-/var/log/qssh-guard-notices.log}
+
+message() {
+    printf 'To: %s\n' "$TO"
+    printf 'Subject: [qssh-guard] %s: qsshd was stopped (rule %s)\n' "$HOST" "$RULE"
+    printf 'Date: %s\n' "$(date -R 2>/dev/null || date)"
+    printf 'MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\n\n'
+    printf 'qssh-guard stopped qsshd on %s at %s.\n\n' "$HOST" "$WHEN"
+    printf 'Rule:   %s\nReason: %s\n\n' "$RULE" "$REASON"
+    printf 'The service stays stopped until a person removes the marker:\n  %s\n' "${MARKER:-(no marker could be written)}"
+    printf 'Then: systemctl start qsshd\n\n'
+    if [ -n "$MARKER" ] && [ -r "$MARKER" ]; then
+        printf -- '---- the marker ----\n'
+        # At most 200 lines, and no line can end the message early.
+        head -n 200 "$MARKER" | sed 's/^\./../'
+    fi
+}
+
+SENT=no
+WHY="no mailer is installed (msmtp or sendmail)"
+for mailer in msmtp sendmail; do
+    if command -v "$mailer" >/dev/null 2>&1; then
+        if message | "$mailer" -t >/dev/null 2>&1; then
+            SENT=yes
+        else
+            WHY="$mailer refused or could not send"
+        fi
+        break
+    fi
+done
+
+if [ "$SENT" = yes ]; then
+    LINE="$WHEN rule=$RULE mail sent to $TO: $REASON (marker $MARKER)"
+else
+    LINE="$WHEN rule=$RULE MAIL NOT SENT ($WHY): $REASON (marker $MARKER)"
+fi
+( umask 077; printf '%s\n' "$LINE" >> "$NOTICES" ) 2>/dev/null
+command -v logger >/dev/null 2>&1 && logger -p auth.crit -t qssh-guard "$LINE" 2>/dev/null
+[ "$SENT" = yes ] || { echo "qssh-guard-mail: MAIL NOT SENT: $WHY" >&2; exit 1; }

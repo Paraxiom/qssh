@@ -62,7 +62,8 @@ enum NodeCommand {
         #[clap(short, long)]
         verbose: bool,
 
-        /// Use quantum-native transport (768-byte frames)
+        /// No effect, kept so that old command lines still run: the
+        /// transport of fixed-size frames is not connected to any connection
         #[clap(long)]
         quantum_native: bool,
 

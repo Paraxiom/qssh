@@ -5,6 +5,7 @@
 use crate::{Result, QsshError, PqAlgorithm};
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
+use crate::restrictions::Restrictions;
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use sha3::{Sha3_256, Digest};
@@ -20,27 +21,9 @@ pub struct AuthorizedKey {
     pub key_data: String,
     /// Optional comment
     pub comment: Option<String>,
-    /// Key options
-    pub options: KeyOptions,
-}
-
-/// Key options from authorized_keys
-#[derive(Debug, Clone, Default)]
-pub struct KeyOptions {
-    /// Command to execute
-    pub command: Option<String>,
-    /// Environment variables
-    pub environment: HashMap<String, String>,
-    /// Allowed source addresses
-    pub from: Option<Vec<String>>,
-    /// Permit agent forwarding
-    pub agent_forwarding: bool,
-    /// Permit port forwarding
-    pub port_forwarding: bool,
-    /// Permit PTY allocation
-    pub pty: bool,
-    /// Permit X11 forwarding
-    pub x11_forwarding: bool,
+    /// What the line restricts (`command=`, `from=`, `no-pty`, ...). The
+    /// server enforces it for the whole session.
+    pub restrictions: Restrictions,
 }
 
 /// Manages authorized keys for users
@@ -139,112 +122,101 @@ impl AuthorizedKeysManager {
         Ok(keys)
     }
     
-    /// Parse a single authorized_keys line
+    /// Parse a single authorized_keys line. `None`: the line authorizes
+    /// nobody, which is also the answer when its restrictions cannot be
+    /// read or name one that qsshd does not enforce (src/restrictions.rs).
     fn parse_key_line(&self, line: &str) -> Option<AuthorizedKey> {
-        let mut parts = line.split_whitespace();
-        let mut key_type = parts.next()?;
-        
-        let mut comment = None;
-        let mut options = KeyOptions::default();
-        
-        // Check if the first part is options
-        if !key_type.starts_with("qssh-") && !key_type.starts_with("ssh-") {
-            // Parse options
-            options = self.parse_options(key_type)?;
-            key_type = parts.next()?;
-        }
-        
-        // Get key data
+        let (field, rest) = match crate::restrictions::split_line(line) {
+            Ok(parts) => parts,
+            Err(why) => {
+                log::warn!("A key line is refused: {}", why);
+                return None;
+            }
+        };
+        let mut parts = rest.split_whitespace();
+        let key_type = parts.next()?;
         let key_data = parts.next()?.to_string();
-        
-        // Rest is comment
         let remaining: Vec<&str> = parts.collect();
-        if !remaining.is_empty() {
-            comment = Some(remaining.join(" "));
-        }
-        
+        let comment = (!remaining.is_empty()).then(|| remaining.join(" "));
+
         // Only accept quantum-safe key types
         if !key_type.starts_with("qssh-") {
             log::warn!("Ignoring non-quantum-safe key type: {}", key_type);
             return None;
         }
-        
+
+        let restrictions = match field {
+            None => Restrictions::none(),
+            Some(field) => match Restrictions::parse(field) {
+                Ok(restrictions) => restrictions,
+                Err(why) => {
+                    // Never the key with fewer restrictions than its line
+                    // asks for: the key is refused.
+                    log::warn!(
+                        "The {} key line of {} is refused: {}",
+                        key_type,
+                        comment.as_deref().unwrap_or("(no comment)"),
+                        why
+                    );
+                    return None;
+                }
+            },
+        };
+
         Some(AuthorizedKey {
             key_type: key_type.to_string(),
             key_data,
             comment,
-            options,
+            restrictions,
         })
     }
-    
-    /// Parse key options
-    fn parse_options(&self, options_str: &str) -> Option<KeyOptions> {
-        let mut options = KeyOptions {
-            pty: true,
-            port_forwarding: true,
-            ..KeyOptions::default()
-        };
-        
-        // Parse comma-separated options
-        for option in options_str.split(',') {
-            let option = option.trim();
-            
-            if let Some(cmd) = option.strip_prefix("command=\"") {
-                if let Some(end) = cmd.rfind('"') {
-                    options.command = Some(cmd[..end].to_string());
-                }
-            } else if let Some(env) = option.strip_prefix("environment=\"") {
-                if let Some(end) = env.rfind('"') {
-                    // Parse VAR=value
-                    if let Some((var, val)) = env[..end].split_once('=') {
-                        options.environment.insert(var.to_string(), val.to_string());
-                    }
-                }
-            } else if let Some(from) = option.strip_prefix("from=\"") {
-                if let Some(end) = from.rfind('"') {
-                    options.from = Some(from[..end].split(',').map(|s| s.to_string()).collect());
-                }
-            } else if option == "no-agent-forwarding" {
-                options.agent_forwarding = false;
-            } else if option == "no-port-forwarding" {
-                options.port_forwarding = false;
-            } else if option == "no-pty" {
-                options.pty = false;
-            } else if option == "no-X11-forwarding" {
-                options.x11_forwarding = false;
-            }
-        }
-        
-        Some(options)
-    }
-    
-    /// Verify a public key against authorized keys
+
+    /// Find the line that authorizes this key for `username`, coming from
+    /// `source`. As with OpenSSH, the first line that holds the key and
+    /// whose `from=` list (if it has one) holds the source decides; its
+    /// restrictions come back with it and bind the session. A line with a
+    /// `from=` list never matches an unknown source.
     pub async fn verify_public_key(
         &self,
         username: &str,
         algorithm: PqAlgorithm,
         public_key: &[u8],
+        source: Option<std::net::IpAddr>,
     ) -> Result<Option<AuthorizedKey>> {
         let keys = self.load_user_keys(username).await?;
-        
+
         // Convert algorithm to key type
         let expected_type = match algorithm {
             PqAlgorithm::Falcon512 => "qssh-falcon512",
             PqAlgorithm::SphincsPlus => "qssh-sphincs+",
             _ => return Ok(None),
         };
-        
+
         // Encode public key to base64 for comparison
         use base64::Engine;
         let key_b64 = base64::engine::general_purpose::STANDARD.encode(public_key);
-        
-        // Find matching key
+
+        let mut refused_by_from = false;
         for key in keys {
-            if key.key_type == expected_type && key.key_data == key_b64 {
+            if key.key_type != expected_type || key.key_data != key_b64 {
+                continue;
+            }
+            let from_ok = match source {
+                Some(addr) => key.restrictions.allows_source(addr),
+                None => key.restrictions.allows_any_source(),
+            };
+            if from_ok {
                 return Ok(Some(key));
             }
+            refused_by_from = true;
         }
-        
+        if refused_by_from {
+            log::warn!(
+                "A key of {} is restricted to other addresses than {}: refused",
+                username,
+                source.map(|a| a.to_string()).unwrap_or_else(|| "an unknown address".into())
+            );
+        }
         Ok(None)
     }
 }
@@ -275,11 +247,29 @@ impl PasswordAuthManager {
         }
     }
 
-    /// Load passwords from file
+    /// Load passwords from file. A file that does not exist holds no
+    /// password: nobody logs in with one.
+    ///
+    /// A file that its group or anyone else may write is refused: whoever
+    /// can write it can give any account a password of their choice.
     pub async fn load_passwords(&self) -> Result<()> {
         if !self.password_file.exists() {
-            log::warn!("Password file does not exist: {:?}", self.password_file);
+            log::debug!("Password file does not exist: {:?}", self.password_file);
+            *self.passwords.write().await = HashMap::new();
             return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&self.password_file).await?.permissions().mode();
+            if mode & 0o022 != 0 {
+                *self.passwords.write().await = HashMap::new();
+                return Err(QsshError::Config(format!(
+                    "the password file {} may be written by others than its owner (mode {:o}): not used",
+                    self.password_file.display(),
+                    mode & 0o777
+                )));
+            }
         }
 
         let file = fs::File::open(&self.password_file).await?;
@@ -306,7 +296,15 @@ impl PasswordAuthManager {
     /// Verify password for user.
     /// Supports both Argon2id (PHC format, starting with `$argon2id$`) and
     /// legacy SHA3-256 hex hashes for backward compatibility.
+    ///
+    /// An empty password is never right, whatever the file holds. (Until
+    /// 0.7.0 `qssh-passwd -d` "deleted" a password by storing the empty
+    /// one.)
     pub async fn verify_password(&self, username: &str, password: &str) -> Result<bool> {
+        if password.is_empty() {
+            let _ = hash_password_argon2id("an empty password takes as long to refuse");
+            return Ok(false);
+        }
         let passwords = self.passwords.read().await;
 
         if let Some(stored_hash) = passwords.get(username) {
@@ -353,7 +351,23 @@ impl PasswordAuthManager {
         Ok(())
     }
 
-    /// Save passwords to file
+    /// Take an account's password away: it can no longer log in with one.
+    /// `false`: it had none.
+    pub async fn remove_password(&self, username: &str) -> Result<bool> {
+        let had_one = self.passwords.write().await.remove(username).is_some();
+        if had_one {
+            self.save_passwords().await?;
+        }
+        Ok(had_one)
+    }
+
+    /// Does this account have a password here?
+    pub async fn has_password(&self, username: &str) -> bool {
+        self.passwords.read().await.contains_key(username)
+    }
+
+    /// Save passwords to file: written beside it, readable and writable by
+    /// its owner only, then put in its place in one step.
     async fn save_passwords(&self) -> Result<()> {
         let passwords = self.passwords.read().await;
         let mut content = String::new();
@@ -365,7 +379,31 @@ impl PasswordAuthManager {
             content.push_str(&format!("{}:{}\n", username, hash));
         }
 
-        fs::write(&self.password_file, content).await?;
+        let mut beside = self.password_file.clone().into_os_string();
+        beside.push(format!(".new.{}", std::process::id()));
+        let beside = PathBuf::from(beside);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let written = async {
+            use tokio::io::AsyncWriteExt;
+            let mut file = options.open(&beside).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // If it was there already, with other rights.
+                file.set_permissions(std::fs::Permissions::from_mode(0o600)).await?;
+            }
+            file.write_all(content.as_bytes()).await?;
+            file.sync_all().await?;
+            fs::rename(&beside, &self.password_file).await
+        }
+        .await;
+        if written.is_err() {
+            let _ = fs::remove_file(&beside).await;
+        }
+        written?;
         Ok(())
     }
 }
@@ -447,15 +485,77 @@ mod tests {
         assert_eq!(key.comment.as_deref(), Some("user@host"));
     }
 
+    /// A line's restrictions are read and come back with the key. A line
+    /// whose restrictions cannot all be enforced authorizes nobody: a key is
+    /// never let in with fewer restrictions than its line asks for.
     #[test]
-    fn test_parse_key_with_options() {
+    fn a_key_line_carries_its_restrictions_or_authorizes_nobody() {
         let mgr = AuthorizedKeysManager::new(PathBuf::from("/tmp"));
-        let line = "command=\"/bin/date\",no-pty qssh-sphincs+ AAAAB3NzaC...";
+        let key = mgr
+            .parse_key_line("command=\"/bin/date -u\",no-pty qssh-falcon512 AAAA backup@host")
+            .unwrap();
+        assert_eq!(key.key_type, "qssh-falcon512");
+        assert_eq!(key.key_data, "AAAA");
+        assert_eq!(key.comment.as_deref(), Some("backup@host"));
+        assert_eq!(key.restrictions.forced_command.as_deref(), Some("/bin/date -u"));
+        assert!(!key.restrictions.pty && key.restrictions.port_forwarding);
 
-        let key = mgr.parse_key_line(line).unwrap();
-        assert_eq!(key.key_type, "qssh-sphincs+");
-        assert_eq!(key.options.command.as_deref(), Some("/bin/date"));
-        assert!(!key.options.pty);
+        let key = mgr.parse_key_line("restrict qssh-falcon512 AAAA").unwrap();
+        assert!(!key.restrictions.pty && !key.restrictions.port_forwarding);
+        assert!(mgr.parse_key_line("qssh-falcon512 AAAA user@host").unwrap().restrictions.is_none());
+
+        for line in [
+            "environment=\"PATH=/tmp\" qssh-falcon512 AAAA user@host",
+            "permitopen=\"host:80\",no-pty qssh-falcon512 AAAA user@host",
+            "no-pty,made-up qssh-falcon512 AAAA user@host",
+            "command=\"never closed qssh-falcon512 AAAA user@host",
+            "from=\"backup.example.com\" qssh-falcon512 AAAA user@host",
+            "no-pty ssh-ed25519 AAAA user@host",
+            "no-pty",
+        ] {
+            assert!(mgr.parse_key_line(line).is_none(), "{line:?} was accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_line_that_lets_a_key_in_is_the_first_whose_from_holds_the_source() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let (key, other, unenforced) = (vec![1u8; 40], vec![2u8; 40], vec![3u8; 40]);
+        let dir = tempfile::tempdir().unwrap();
+        let qssh_dir = dir.path().join("alice").join(".qssh");
+        std::fs::create_dir_all(&qssh_dir).unwrap();
+        std::fs::write(
+            qssh_dir.join("authorized_keys"),
+            format!(
+                "from=\"10.0.0.0/8\",command=\"/bin/inside\" qssh-falcon512 {k} inside\n\
+                 from=\"192.168.1.8\",no-pty qssh-falcon512 {k} house\n\
+                 from=\"203.0.113.0/24\" qssh-falcon512 {o} other\n\
+                 environment=\"A=b\" qssh-falcon512 {u} unenforced\n",
+                k = b64.encode(&key),
+                o = b64.encode(&other),
+                u = b64.encode(&unenforced),
+            ),
+        )
+        .unwrap();
+        let mgr = AuthorizedKeysManager::new(dir.path().to_path_buf());
+        let from = |addr: &str| Some(addr.parse::<std::net::IpAddr>().unwrap());
+        let find = |k: Vec<u8>, source| {
+            let mgr = &mgr;
+            async move { mgr.verify_public_key("alice", PqAlgorithm::Falcon512, &k, source).await.unwrap() }
+        };
+
+        let line = find(key.clone(), from("10.1.2.3")).await.unwrap();
+        assert_eq!(line.restrictions.forced_command.as_deref(), Some("/bin/inside"));
+        let line = find(key.clone(), from("192.168.1.8")).await.unwrap();
+        assert!(line.restrictions.forced_command.is_none() && !line.restrictions.pty);
+        // From anywhere else, and from an address nobody could read: refused.
+        assert!(find(key.clone(), from("192.168.1.9")).await.is_none());
+        assert!(find(key.clone(), None).await.is_none());
+        assert!(find(other.clone(), from("10.1.2.3")).await.is_none());
+        assert!(find(other, from("203.0.113.77")).await.is_some());
+        // A restriction that is not enforced: the key is not let in at all.
+        assert!(find(unenforced, from("10.1.2.3")).await.is_none());
     }
 
     #[test]

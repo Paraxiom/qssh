@@ -214,39 +214,20 @@ impl<'a> ClientHandshake<'a> {
         let (identity_key, identity_pubkey) = Self::load_identity_key();
         let certificate = Self::load_certificate();
 
+        // QKD: asked for, and not done. The code below this point can take
+        // a key from a key service and mix it into the session's secret,
+        // but the server never fetches the same key (no key identifier is
+        // even exchanged), so a session keyed that way could not be read
+        // by its other end. Until both halves exist no key service is
+        // asked: the session is post-quantum only, and says so.
+        if config.use_qkd {
+            log::warn!(
+                "QKD was asked for, but qssh does not use keys from a QKD key service yet: \
+                 this session is post-quantum only"
+            );
+        }
         #[cfg(feature = "qkd")]
-        let qkd_client = if config.use_qkd {
-            // Create QKD configuration from QSSH config
-            let qkd_config = crate::qkd::QkdConfig {
-                cert_path: config.qkd_cert_path.clone(),
-                key_path: config.qkd_key_path.clone(),
-                ca_path: config.qkd_ca_path.clone(),
-                timeout_ms: 5000,
-                cache_size: 10,
-                min_entropy: 0.9,
-            };
-
-            let endpoint = match config.qkd_endpoint.clone() {
-                Some(ep) => ep,
-                None => {
-                    log::warn!("QKD enabled but no endpoint configured");
-                    String::new()
-                }
-            };
-
-            match QkdClient::new(endpoint, Some(qkd_config)) {
-                Ok(client) => {
-                    log::info!("QKD client initialized successfully");
-                    Some(client)
-                }
-                Err(e) => {
-                    log::warn!("Failed to create QKD client: {}", e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let qkd_client: Option<QkdClient> = None;
 
         Self {
             config,
@@ -667,10 +648,28 @@ impl<'a> ClientHandshake<'a> {
             );
         }
 
-        // Determine authentication method
-        // Priority: 1. Certificate  2. Public key  3. Password
+        // Determine authentication method. A password is used only when
+        // one was asked for (`qssh -P`), and then it comes first: whoever
+        // asks to log in with a password means that, key or not. (Until
+        // 0.7.0 the password came last, so `-P` did nothing for anyone who
+        // had a key.) Otherwise: 1. Certificate  2. Public key.
         let user_payload = user_auth_payload(&session_id, &self.config.username);
-        let auth_msg = if let Some(cert_data) = self.certificate.take() {
+        let auth_msg = if let Some(password) = &self.config.password {
+            log::info!(
+                "Using password authentication for user {}",
+                self.config.username
+            );
+            // Sent inside the transport, now encrypted to the authenticated
+            // server.
+            AuthMessage {
+                username: self.config.username.clone(),
+                auth_method: AuthMethod::Password {
+                    password_hash: password.as_bytes().to_vec(),
+                },
+                signature: Vec::new(),
+                session_id: session_id.clone(),
+            }
+        } else if let Some(cert_data) = self.certificate.take() {
             log::info!(
                 "Using certificate authentication for user {}",
                 self.config.username
@@ -697,21 +696,6 @@ impl<'a> ClientHandshake<'a> {
                     public_key: pub_key.clone(),
                 },
                 signature: falcon_sign(priv_key, &user_payload)?,
-                session_id: session_id.clone(),
-            }
-        } else if let Some(password) = &self.config.password {
-            log::info!(
-                "Using password authentication for user {}",
-                self.config.username
-            );
-            // Sent inside the transport, now encrypted to the authenticated
-            // server.
-            AuthMessage {
-                username: self.config.username.clone(),
-                auth_method: AuthMethod::Password {
-                    password_hash: password.as_bytes().to_vec(),
-                },
-                signature: Vec::new(),
                 session_id: session_id.clone(),
             }
         } else {
@@ -846,6 +830,8 @@ pub struct ServerHandshake {
     host_key: Arc<PqKeyExchange>,
     auth_manager: Option<AuthorizedKeysManager>,
     password_manager: Option<crate::auth::PasswordAuthManager>,
+    /// May an account log in with a password at all?
+    password_auth: bool,
     qkd_endpoint: Option<String>,
     /// CA keys trusted to sign user certificates. Empty: certificate login
     /// is off.
@@ -856,22 +842,27 @@ impl ServerHandshake {
     /// `host_key` is the server's persistent identity: clients pin its
     /// Falcon-512 public key, so it must be the same for every connection.
     pub fn new(stream: TcpStream, host_key: impl Into<Arc<PqKeyExchange>>) -> Self {
+        // The password file is read when a password is presented, by the
+        // manager that checks it. (Until 0.7.0 it was read into another
+        // manager than the one that checked: no password was ever right.)
         let password_manager = crate::auth::system_password_auth();
-
-        // Try to load passwords (ignore errors)
-        let pm_clone = crate::auth::system_password_auth();
-        tokio::spawn(async move {
-            let _ = pm_clone.load_passwords().await;
-        });
 
         Self {
             stream,
             host_key: host_key.into(),
             auth_manager: Some(crate::auth::system_authorized_keys()),
             password_manager: Some(password_manager),
+            password_auth: true,
             qkd_endpoint: None,
             trusted_user_cas: Vec::new(),
         }
+    }
+
+    /// Allow or refuse logins with a password (allowed unless said
+    /// otherwise; an account has one only if `qssh-passwd` gave it one).
+    pub fn with_password_auth(mut self, allowed: bool) -> Self {
+        self.password_auth = allowed;
+        self
     }
 
     /// Set QKD endpoint for server
@@ -888,7 +879,17 @@ impl ServerHandshake {
     }
 
     /// Perform server handshake
-    pub async fn perform(mut self) -> Result<(Transport, String)> {
+    ///
+    /// Returns the transport, the login name, and what the credential that
+    /// was accepted restricts (a key line's `command=`, `no-pty`, ...; a
+    /// certificate's missing permissions). **The caller must enforce the
+    /// restrictions for the whole session**: the handshake only checks
+    /// `from=`.
+    pub async fn perform(mut self) -> Result<(Transport, String, crate::restrictions::Restrictions)> {
+        // Where the connection comes from, for a key line's `from=`.
+        let source = self.stream.peer_addr().ok().map(|addr| addr.ip());
+        let mut restrictions = crate::restrictions::Restrictions::none();
+
         // Receive client hello
         let (client_hello, client_hello_bytes) = match read_frame(&mut self.stream).await? {
             (Message::ClientHello(msg), bytes) => (msg, bytes),
@@ -1003,8 +1004,14 @@ impl ServerHandshake {
             }
         };
 
+        // A name that is not a login name is refused before anything is
+        // done or written with it: until 0.6.0 the lines below wrote it to
+        // the log as it came, line breaks included, from a client that had
+        // not logged in. (`Account::lookup` above shows it escaped.)
+        let name_ok = crate::account::is_valid_username(&auth_msg.username);
+
         // Verify authentication
-        let credentials_ok = match &auth_msg.auth_method {
+        let credentials_ok = name_ok && match &auth_msg.auth_method {
             AuthMethod::PublicKey {
                 algorithm: _,
                 public_key,
@@ -1021,14 +1028,16 @@ impl ServerHandshake {
                 } else if let Some(auth_mgr) = &self.auth_manager {
                     // Check authorized_keys
                     match auth_mgr
-                        .verify_public_key(&auth_msg.username, PqAlgorithm::Falcon512, public_key)
+                        .verify_public_key(&auth_msg.username, PqAlgorithm::Falcon512, public_key, source)
                         .await
                     {
-                        Ok(Some(_)) => {
+                        Ok(Some(line)) => {
                             log::info!(
-                                "User {} authenticated successfully with public key",
-                                auth_msg.username
+                                "User {} authenticated successfully with public key{}",
+                                auth_msg.username,
+                                if line.restrictions.is_none() { "" } else { " (a restricted key)" }
                             );
+                            restrictions = line.restrictions;
                             true
                         }
                         Ok(None) => {
@@ -1046,13 +1055,18 @@ impl ServerHandshake {
                     false
                 }
             }
+            AuthMethod::Password { .. } if !self.password_auth => {
+                log::warn!("Password login is switched off: refused for user {}", auth_msg.username);
+                false
+            }
             AuthMethod::Password { password_hash } => {
                 if let Some(password_mgr) = &self.password_manager {
                     // password_hash is the plaintext password (encrypted in transit)
                     let mut password = String::from_utf8_lossy(password_hash).into_owned();
-                    let result = password_mgr
-                        .verify_password(&auth_msg.username, &password)
-                        .await;
+                    let result = match password_mgr.load_passwords().await {
+                        Ok(()) => password_mgr.verify_password(&auth_msg.username, &password).await,
+                        Err(e) => Err(e),
+                    };
                     // Zeroize password from memory immediately after verification
                     {
                         use zeroize::Zeroize;
@@ -1107,6 +1121,9 @@ impl ServerHandshake {
                                         &auth_msg.signature,
                                     );
                                     if sig_valid {
+                                        restrictions = crate::restrictions::Restrictions::of_certificate_extensions(
+                                            cert.extensions.keys().map(|name| name.as_str()),
+                                        );
                                         log::info!(
                                             "User {} authenticated with certificate (key_id: {})",
                                             auth_msg.username,
@@ -1158,7 +1175,7 @@ impl ServerHandshake {
             .send_message(&Message::Auth(auth_msg.clone()))
             .await?;
 
-        Ok((transport, auth_msg.username))
+        Ok((transport, auth_msg.username, restrictions))
     }
 
     /// Tell the client why the handshake stops (best effort, unencrypted:

@@ -1,4 +1,355 @@
 # Changelog
+## 0.7.0 (2026-12-03), protocol 0.5
+
+The work of 21 and 22 November 2026, after the released 0.6.0 was put to
+daily use on real servers: the defects that use showed are fixed, commands,
+file copy and forwarding work as with ssh, and `qssh-guard` is added.
+**It does not interoperate with 0.6.0: upgrade servers and clients
+together.** The sections below are in the order the work was done, newest
+first.
+
+### qssh is called as ssh is: git and rsync ride on it (2026-11-22)
+
+No change of protocol: this client talks to the servers of the section
+below.
+
+- **`qssh host command arguments`**, as with ssh, beside `-c 'command'`.
+  Also `-l name`, `-o Name=value` (understood: `Port`, `User`, `HostName`,
+  `StrictHostKeyChecking`, `UserKnownHostsFile`, `BatchMode`; any other is
+  accepted and has no effect), `-n`, `-q`, `-G`, `-t`, `-T`, `-x`, `-a`.
+  `StrictHostKeyChecking=no` is taken as `accept-new`: a host key that
+  changed is still refused. `-i` is refused, not ignored: qssh cannot be
+  told which key file to use on the command line.
+- **What it gives.** `GIT_SSH_COMMAND=qssh git ...` and `rsync -e qssh ...`
+  work as they are (git asks `-G` first, to learn that the program takes
+  ssh's options). An OpenSSH connection can also be carried inside qssh:
+  `ssh -o ProxyCommand='qssh user@host nc 127.0.0.1 PORT' ...`.
+- **qssh's own input and outputs are read and written whatever mode they
+  were handed over in** (`src/stdio.rs`). rsync hands the program it calls
+  an output in non-blocking mode. A write told "try again" was taken for
+  an error in the middle of a buffered write, bytes of the conversation
+  were lost, and rsync waited for ever. Found by the test below.
+- Tested against a real server inside the test, with the real `git` (push,
+  list, clone, fsck, a second commit pushed and pulled) and the real
+  `rsync` (send, update with a deletion, bring back) of the machine.
+- Tried on the storage server the same day: rsync both ways, the whole
+  history of this repository pushed to a plain repository there and
+  cloned back (169 commits, fsck clean), and git to the git service with
+  its ssh carried inside qssh.
+- Not done: `-W` (ssh's own way to carry a connection, in place of `nc`),
+  `-i`, `ControlMaster`. A terminal for a command (`-t`).
+
+### Protocol 0.5: flow control per channel, and what "like ssh" still lacked (2026-11-22)
+
+**Both ends must be upgraded together: a 0.4 peer is refused at the
+version check.**
+
+- **Flow control per channel.** Each side sends on a channel only what its
+  window allows (1 MiB), and room is given back (`WindowAdjust`) as the
+  data is really taken: written to the TCP connection, to the command, to
+  the terminal, to our outputs. A reader that stops reading (a forwarded
+  connection nobody reads, a command whose output goes into a program that
+  waits) stops its own sender after about one window, and nothing else.
+- **What it replaces.** Until 0.7.0 every channel announced a window that
+  nothing counted. Data waited in a queue of fixed length, and when one
+  was full the task that reads the connection waited with it: one stuck
+  reader held up every other channel of the connection, on either side.
+- The transport counts the windows itself (`src/transport/flow.rs`), in
+  `send_message` and `receive_message`: no path can send or receive data
+  outside them. A peer that sends more than a window allows is cut off.
+  Data for a closed channel is dropped, and is no error. A message of at
+  most half a window is never sent in pieces.
+- **A caller dropped while it waits no longer damages the connection.**
+  Every frame is written to its end by a task of its own, and a frame
+  partly read stays with the connection. Until 0.7.0 a `select!` that
+  moved on, or an aborted task, could leave half a frame written or read,
+  and everything after it was unreadable.
+- **A command that echoes a large input** no longer stops both sides: the
+  client sends the input beside writing the output, not from the same
+  loop.
+- **Password login works.** The server read the password file into one
+  object and checked passwords against another, empty one: none was ever
+  right. Repaired, with what that fault was hiding:
+  - `qssh-passwd -d` stored the empty password instead of removing the
+    entry. It now removes it, and an empty password is never right;
+  - the file was written readable by all. It is now its owner's alone,
+    written in one step, and a file others may write is not used;
+  - `qssh -P` did nothing for anyone who had a key. A password asked for
+    is now what is used;
+  - `qssh-passwd` no longer overwrites a file it could not read.
+  The passwords are qssh's own (`qssh-passwd`, `/etc/qssh/passwords`),
+  never the system's. `qsshd --no-password-auth` refuses them all.
+- **`qsshd --gateway-ports no|yes|clientspecified`**, as OpenSSH: who may
+  reach a listener a client asks of the server (`-R`). The default is
+  `no`: the server's own machine only.
+- **A command's text is no longer in the log or the audit record** at the
+  ordinary level: a command line can carry a secret. Both say that a
+  command ran and how long it is, the audit record adds its fingerprint
+  (SHA3-256), and the text is shown at the debug level (`qsshd -v`).
+- **Agent forwarding (`-A`) carries its connections like forwards.** On the
+  server each connection to the forwarded socket read the session's
+  connection beside the session's own reader, and took its messages. And
+  **the client carried a channel to its agent whether or not `-A` had been
+  given**: any server it logged in to could have had its agent sign. Such
+  a channel is now refused unless asked for. A command, and not only a
+  shell on a terminal, is told where the socket is, as `QSSH_AUTH_SOCK`
+  (this agent does not speak OpenSSH's protocol, so not `SSH_AUTH_SOCK`).
+- **X11 forwarding refuses in words.** It never forwarded a display, and
+  trying could damage a session. The server refuses the request and says
+  why; `-X` and `-Y` warn and go on. Still to be built.
+- **`--qkd` says what it does: nothing yet.** No key from a QKD key service
+  is used: the client could fetch one and mix it in, but the server's half
+  never existed, so such a session could not have been read by its other
+  end. The options say so and the client warns. A build with the `qkd`
+  feature no longer asks a key service at all (it sent the first 16 bytes
+  of the fetched key unencrypted as a "proof").
+- **`qssh host -c command` returns when the command has ended**, also when
+  forwards were asked for with it (on the command line or in the settings
+  file): they are served only as long as one of them still carries a
+  connection, as with OpenSSH. Until 0.7.0 the program then stayed until
+  Ctrl-C, so a scripted command through a host with a `LocalForward` line
+  never returned. `-N` is the way to keep forwards up.
+- **A command does not stay behind when its client leaves** with its output
+  stuck: whoever waits for room on a connection that has ended is told.
+- Tested against a real server inside the tests: four forwards stuck at
+  once (a reader that does not read and a target that does not read, on
+  each side) while twelve conversations pass on the same connection, then
+  64 MiB through each, exact; a command with 40 MB of unread output; an
+  echo of 24 MiB; a command that ignores its input; passwords right, wrong,
+  empty, taken away; a stand-in agent reached through the forwarded socket
+  by eight conversations at once. Planted mistakes: 15 of 15 caught for
+  flow control; 16 of 17 for the rest (the one not caught changes nothing
+  a program can see; it showed a path without a test, which now has one).
+- Tried on the storage server the same day: git answered through a forward
+  five times out of five while 200 MB of a command's output on the same
+  connection sat unread for 15 seconds, then all of it arrived; 30 MB
+  echoed back intact; one login with a password given by `qssh-passwd`,
+  refused once the password was taken away.
+- Not done: logging in with a key held by the agent (the agent is
+  forwarded, but no qssh login uses an agent yet); X11 forwarding; QKD
+  keys.
+
+### Protocol 0.4: a command's streams (2026-11-22)
+
+**Both ends must be upgraded together: a 0.3 peer is refused at the
+version check.**
+
+- **A command now has its input, its two outputs and no limit.** What the
+  client sends is the command's standard input, and the end of it is
+  passed on; standard output and error output come back apart
+  (`ExtendedData`, new, carries the error output), in chunks of at most
+  16 KiB, as they are produced; then the exit status.
+- **What it replaces.** Until 0.6.0 a command was given no input
+  (`qssh -c 'cat > file' < local` wrote an empty file); the server ran it
+  to its end and put its whole output in one message, which the transport
+  refuses above 1 MiB, so a larger output came back as nothing, not even
+  an exit status; error output was mixed into the rest; the client turned
+  output into text, which mangles bytes; and it gave up after 30 seconds.
+- `qssh -c` connects its own input and outputs to the command's and leaves
+  with the command's exit status (255 when the connection is lost).
+- Library: `QsshClient::exec_stream(command, stdin, stdout, stderr)`.
+  `exec_with_status` is kept and returns both outputs together as text.
+- Tested against a real server inside the test: 5 MB of binary data each
+  way, input through `cat`, the end of input, the two outputs apart, exit
+  statuses, output arriving while the command runs, a command of 32
+  seconds. Six planted mistakes: five caught by the tests, the sixth by a
+  check at compile time added for it.
+- Not changed: a command whose client went away keeps running until it
+  writes to an output nobody reads.
+
+### Found on a real server on the first day (2026-11-22)
+
+- **`qscp` reported a copy as done under a key with a forced command.**
+  The server ran the forced command instead of the copy, and its status
+  of 0 was taken for the copy's. Every script `qscp` sends now ends by
+  saying a word drawn for that one run, and a copy is done only when the
+  word came back (`src/copy.rs`).
+- **The guard counted one refused login as two.** qsshd writes two lines
+  for a refused key (why, then "Authentication failed") and both were
+  counted: with `MaxRefusals 5` the service stopped at the third refused
+  login. Only the line every refused login ends with is counted now.
+- **Every log record of qsshd is on one line** (`src/logline.rs`). Text
+  chosen by a client is written to the log (a command, a goodbye, a
+  forward's target): with a line break in it, the rest stood on a line of
+  its own and read like a line written by the server. Control characters
+  in a record become spaces, and a very long record is cut.
+- **A malformed login name is refused before anything is written with
+  it.** A password attempt wrote the name to the log as it came, from a
+  client that had not logged in (`tests/log_lines.rs`).
+
+### Forwarding carries whole conversations (2026-11-22)
+
+- **Each direction of a forwarded connection ends by itself**, as with
+  TCP (`port_forward::bridge`, used by every forward on both sides). The
+  first direction to end used to close the other: a program that sends
+  its request, closes its sending half and waits for the answer never got
+  the answer.
+- **A forward can be used while the session's shell is open.** The
+  shell's loop reads the connection; it dropped every message that was
+  not the shell's, so a forward opened after the shell had started was
+  never served. Those messages are now served beside the shell.
+- **The server reaches a forward's target in a task of its own**, with a
+  limit of 20 s. It did so inside the session's message loop: while an
+  address did not answer, nothing else of the session moved.
+- **Forward channels take their numbers from counters**, in ranges of
+  their own for the client's and the server's. They were drawn at random
+  below 65536.
+- **A listener asked of the server (`-R`) is on the server's own machine
+  only.** The client's default was every address, and the server bound
+  whatever was asked; it now binds its loopback address in every case
+  (there is no setting to widen it). `-L` and `-R` take an optional bind
+  address in front.
+- **`qssh -N`**: no shell and no command, only the forwards, kept up
+  until the connection ends or Ctrl-C.
+- A forward the other side cannot serve is refused with the channel's
+  close instead of a wait for a timeout; a forward's first data can no
+  longer be lost between its accept and its registration.
+- Not done: flow control per channel. A forward whose reader stops
+  reading holds up the rest of its connection.
+
+### File copy works for every account (2026-11-22)
+
+- **`qscp` copies over the command path** (`src/copy.rs`,
+  `tests/file_copy.rs`), as the account, where it used the SFTP subsystem,
+  which a root qsshd refuses to every account but root. A file is streamed
+  a chunk at a time (it was read whole into memory). To the server, it
+  goes to a temporary file that is moved into place only when the number
+  of bytes that arrived is the size announced: a copy cut short leaves
+  nothing behind and does not replace the file that was there.
+- `-r` copies directories both ways (it only went up, and built its
+  `mkdir -p` from an unquoted name). Names are handed to the remote shell
+  quoted; names listed by the server are refused if they would write
+  outside the destination. Links are not followed, and are reported.
+- `-p` keeps permissions and modification time, both ways; without it an
+  executable stays executable.
+- `qscp` reads `~/.qssh/config` as `qssh` does (HostName, Port, User,
+  host key policy); the user name may be left out; several sources may go
+  into a directory. `-P` has no default of its own any more.
+- A key with a forced command cannot copy this way: its command runs.
+
+### A key's restrictions are enforced; the programs say what they use (2026-11-22)
+
+- **A key's restrictions are enforced.** `authorized_keys` lines may
+  start with `command="..."`, `from="..."`, `no-pty`,
+  `no-port-forwarding`, `no-agent-forwarding`, `no-X11-forwarding`,
+  `restrict` and the words that switch one thing back on after it. qsshd
+  read them and enforced none: a restricted key had full access. Now
+  (`src/restrictions.rs`, `tests/key_restrictions.rs`):
+  - `command=`: every command and every shell request runs that command;
+    what was asked is in `QSSH_ORIGINAL_COMMAND` (and
+    `SSH_ORIGINAL_COMMAND`); file transfer is refused.
+  - `from=`: the key is accepted only from the listed addresses, networks
+    or address patterns; `!` excludes. Host names are not supported.
+  - `no-pty`: no terminal; a shell request gets the shell on pipes, with
+    its error output apart, and the client is told (new message
+    `RequestFailure`) and leaves its own terminal in its ordinary mode.
+  - `no-port-forwarding`: refused in both directions; the agent and the
+    display likewise.
+  - **A restriction qsshd does not enforce refuses the key**
+    (`environment=`, `permitopen=`, `permitlisten=`, `tunnel=`,
+    `expiry-time=`, `principals=`, `cert-authority`, any unknown word, a
+    line that does not parse): a key is never let in with fewer
+    restrictions than its line asks for.
+  - A certificate's `permit-pty`, `permit-port-forwarding`,
+    `permit-agent-forwarding` and `permit-X11-forwarding` extensions are
+    enforced the same way: one that is absent is a restriction.
+- **The end of the client's input is sent as such** (`Eof`), where the
+  shell client sent the byte of Ctrl-D: the server passes it to a
+  terminal as Ctrl-D and closes the input of what runs without one.
+  Client and server of this version must be used together.
+- **The start-up lines are true.** Client and server printed "Transport:
+  Quantum-native (768-byte indistinguishable frames)": that transport is
+  not connected to any connection, and frames are as long as their
+  messages. The server printed "Post-quantum algorithms: SPHINCS+,
+  Falcon" and the client the `--pq-algo` value (SPHINCS+ by default): no
+  handshake uses SPHINCS+. They now print the key exchange and the key
+  type in use. `--pq-algo`, `--quantum-native` and `--classical` are still
+  accepted, say in their help that they have no effect, and the first two
+  warn when given. The client's warning that "Kyber" is vulnerable, in a
+  program whose key exchange is ML-KEM, is gone.
+
+### Two connections of one account are two sessions (2026-11-22)
+
+- The server's table of connections was keyed by the login name. A second
+  connection of the same account replaced the first one's entry (its
+  channels and their terminal settings), the end of either connection
+  removed the entry of both, and the connection limit counted names. Each
+  connection now has a key of its own.
+- Tested with two connections of one account, the first ending before the
+  second opens its shell; the test fails with the old keying.
+
+### A shell session ends with the shell (2026-11-22)
+
+- **The client returns when the remote shell exits.** It kept waiting for
+  a key: the closed channel was not handled. `qssh host` now leaves with
+  the shell's exit status, which the server sends.
+- **The end of piped input no longer ends the session at once.** It is
+  passed to the shell as an end of input, and what the shell still prints
+  arrives (`echo ls | qssh host` printed nothing before).
+- **The shell's last output is sent before the end is announced** (it was
+  cut by aborting the task that carried it).
+- Library: `QsshClient::shell_with_io(stdin, stdout, raw_terminal)` and
+  `shell_with_status()`.
+- One test against a real server and a real shell; four planted mistakes
+  that bring the old behaviour back, each caught.
+
+### Nothing typed in a shell goes into a log line (2026-11-22)
+
+- The server's shell handler logged, at INFO, every chunk a client sent,
+  with its content: what was typed in a shell, passwords included, was in
+  the system journal in clear. It now logs sizes only, at trace level.
+  **On a 0.6.0 server, set `RUST_LOG=info,qssh::shell_handler_thread=warn`
+  in `/etc/qssh/qsshd.env` and restart it.**
+
+### Two defects of 0.6.0, found by using it (2026-11-22)
+
+- **`qssh -p 22222` was ignored when ~/.qssh/config had a `Port`.** The
+  option's default was 22222 and it was honoured only when it differed
+  from it, so the client dialled the config's port. A port given on the
+  command line now always wins (`choose_port`).
+- **qsshd said "Loaded N authorized keys" for a file that decides
+  nothing.** `--authorized-keys` (which the packaged unit sets to
+  `/etc/qssh/authorized_keys`) is read and counted, and no login is
+  decided from it: qsshd reads each account's `~/.qssh/authorized_keys`,
+  or `~/.ssh/authorized_keys` when the first does not exist. An
+  administrator who removed a key from the `/etc` file revoked nothing.
+  The behaviour is unchanged in this commit; the start-up line now says
+  what the file is and is not. Whether the file should decide is open.
+
+### qssh-guard: qsshd under a guard that stops it (2026-11-21)
+
+- **`qssh-guard --config FILE -- qsshd ...`** (`src/bin/qssh-guard.rs`, the
+  rules in `src/guard.rs`) runs qsshd as its child, passes its log on
+  unchanged, and stops it when a line trips a rule: a connection from an
+  address that is not allowed, a login name that is not allowed, too many
+  refused logins inside a window, a kind of forwarding that is switched
+  off, or a server program whose SHA-256 is not the expected one.
+- **A stop stays a stop.** The guard kills the server first, then writes a
+  marker (`LatchDir`, mode 0600, never over another), then runs the
+  `Notify` program, and exits with status 86. While a marker exists the
+  guard starts nothing. `packaging/qsshd-guarded.service` does not restart
+  on 86. A person reads the marker, removes it and starts the service.
+- **A judge, optional:** a small model behind a chat completions address,
+  shown the recent lines, which answers `NORMAL` or `SUSPICIOUS`. It can
+  only add a stop: no answer of it cancels a rule or resets a count, and
+  only the word `NORMAL` is a clearance. Its address must be on the same
+  machine unless `JudgeOffMachine yes`, since log lines hold addresses and
+  login names.
+- **What it is not.** It sees what qsshd logs and nothing else. It does not
+  make qsshd correct. Whoever can reach the port can stop the service on
+  purpose (one login attempt under a name that is not allowed is enough):
+  that is the trade it makes. The rules only move toward a stop, so lines
+  added to the log can cause one and cannot prevent one.
+- **Notice by mail:** `packaging/qssh-guard-mail RECIPIENT` hands one
+  message to the machine's own mailer (`msmtp -t`, else `sendmail -t`). It
+  holds no password. What came from the log goes in the body only. When no
+  mail went out it says so, ends with status 1, and the notice is kept in
+  `/var/log/qssh-guard-notices.log` either way. Tested with a stand-in
+  mailer; no real mail was sent by it yet.
+- 13 unit tests and 11 tests of the program around a stand-in server; 15
+  planted mistakes, each caught (two of them only after two tests were
+  added). Run once on a real service, on one machine, without a judge.
+  The judge was tested against a stub, not yet against a real model.
 
 ## 0.6.0 (2026-10-15), security release, protocol 0.3
 
