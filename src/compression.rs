@@ -1,12 +1,22 @@
 //! Compression Support for QSSH
 //!
-//! Implements zlib, zstd, and lz4 compression algorithms for bandwidth optimization
+//! Implements zlib, zstd, and lz4 compression algorithms for bandwidth optimization.
+//!
+//! All three are written in Rust (flate2 on miniz_oxide, ruzstd, lz4_flex): none of them
+//! compiles or links the C libraries. The formats are the standard ones, so data written
+//! by the C libraries is read here and the reverse.
 
 use std::io::{Read, Write};
 use flate2::Compression as ZlibLevel;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder as ZlibWriteEncoder;
 use crate::{Result, QsshError};
+
+/// The largest output the LZ4 and Zstandard decoders will produce.
+///
+/// A compressed message states or implies its own size. Without a bound, four bytes are
+/// enough to ask the LZ4 decoder for 4 GiB.
+pub const MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
 
 /// Compression algorithms supported by QSSH
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,28 +202,56 @@ impl CompressionContext {
         Ok(result)
     }
 
-    /// Compress using zstd
+    /// Compress using zstd, into one standard Zstandard frame.
+    ///
+    /// The Rust encoder has a single working level, close to level 1 of the C library,
+    /// so the context's level does not apply here: the output is larger than what the C
+    /// library gave at level 6, and any Zstandard decoder reads it.
     fn compress_zstd(&self, data: &[u8]) -> Result<Vec<u8>> {
-        zstd::encode_all(data, self.level as i32)
-            .map_err(|e| QsshError::Protocol(format!("Zstd compression failed: {}", e)))
+        Ok(ruzstd::encoding::compress_to_vec(
+            data,
+            ruzstd::encoding::CompressionLevel::Fastest,
+        ))
     }
 
-    /// Decompress using zstd
+    /// Decompress one Zstandard frame, up to `MAX_DECOMPRESSED_SIZE` bytes of output.
     fn decompress_zstd(&self, data: &[u8]) -> Result<Vec<u8>> {
-        zstd::decode_all(data)
-            .map_err(|e| QsshError::Protocol(format!("Zstd decompression failed: {}", e)))
+        let failed = |e: &dyn std::fmt::Display| {
+            QsshError::Protocol(format!("Zstd decompression failed: {}", e))
+        };
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(data).map_err(|e| failed(&e))?;
+        let mut result = Vec::new();
+        (&mut decoder)
+            .take(MAX_DECOMPRESSED_SIZE as u64 + 1)
+            .read_to_end(&mut result)
+            .map_err(|e| failed(&e))?;
+        if result.len() > MAX_DECOMPRESSED_SIZE {
+            return Err(failed(&"the data is larger than this decoder accepts"));
+        }
+        Ok(result)
     }
 
-    /// Compress using lz4
+    /// Compress using lz4: one LZ4 block behind its uncompressed size, four bytes,
+    /// little endian. This is the layout the C library's binding wrote.
     fn compress_lz4(&self, data: &[u8]) -> Result<Vec<u8>> {
-        lz4::block::compress(data, Some(lz4::block::CompressionMode::DEFAULT), true)
-            .map_err(|e| QsshError::Protocol(format!("LZ4 compression failed: {}", e)))
+        if data.len() > MAX_DECOMPRESSED_SIZE {
+            return Err(QsshError::Protocol(
+                "LZ4 compression failed: the data is larger than the decoder accepts".into(),
+            ));
+        }
+        Ok(lz4_flex::block::compress_prepend_size(data))
     }
 
-    /// Decompress using lz4
+    /// Decompress one size-prefixed LZ4 block, up to `MAX_DECOMPRESSED_SIZE` bytes of output.
     fn decompress_lz4(&self, data: &[u8]) -> Result<Vec<u8>> {
-        lz4::block::decompress(data, None)
-            .map_err(|e| QsshError::Protocol(format!("LZ4 decompression failed: {}", e)))
+        let failed = |e: &dyn std::fmt::Display| {
+            QsshError::Protocol(format!("LZ4 decompression failed: {}", e))
+        };
+        let (size, block) = lz4_flex::block::uncompressed_size(data).map_err(|e| failed(&e))?;
+        if size > MAX_DECOMPRESSED_SIZE {
+            return Err(failed(&"the stated size is larger than this decoder accepts"));
+        }
+        lz4_flex::block::decompress(block, size).map_err(|e| failed(&e))
     }
 
     /// Get compression statistics
@@ -392,6 +430,104 @@ mod tests {
 
         let decompressed = ctx.decompress(&compressed).unwrap();
         assert_eq!(decompressed, data);
+    }
+
+    /// The text the reference outputs below were made from.
+    fn reference_text() -> Vec<u8> {
+        let mut text = Vec::new();
+        for i in 0..48u32 {
+            text.extend_from_slice(
+                format!(
+                    "line {:02}: the quick brown fox jumps over the lazy dog, again\n",
+                    i % 9
+                )
+                .as_bytes(),
+            );
+        }
+        text
+    }
+
+    // What the C libraries wrote for `reference_text()`: lz4 1.10.0 (crate lz4 1.28.1,
+    // default mode, size prepended) and zstd 1.5.7 (crate zstd 0.13.3, level 6). These
+    // are the two crates qssh used up to 0.7.1. Compressed test text, nothing secret.
+    const LZ4_FROM_C: &str = "400b0000f1186c696e652030303a2074686520717569636b2062726f776e20666f78206a756d7073206f7665721f00f2016c617a7920646f672c20616761696e0a3c001f313c00281f323c00281f333c00281f343c00281f353c00281f363c00281f373c00281f383c00280f1c02ffffffffffffffffff0f506761696e0a";
+    const ZSTD_FROM_C: &str = "28b52ffd0058fd0200f4036c696e652030303a2074686520717569636b2062726f776e20666f78206a756d7073206f7665726c617a7920646f672c20616761696e0a31323334353637380b20803397071bf9e0034a0789a124900e240649403a2099df808beb9301";
+
+    #[test]
+    fn lz4_and_zstd_round_trip() {
+        let text = reference_text();
+        let empty: &[u8] = &[];
+        let one: &[u8] = &[7];
+        let noise: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        for algorithm in [CompressionAlgorithm::Lz4, CompressionAlgorithm::Zstd] {
+            for data in [empty, one, &text[..], &noise[..]] {
+                let mut ctx = CompressionContext::new(algorithm, 6);
+                let compressed = ctx.compress(data).unwrap();
+                assert_eq!(ctx.decompress(&compressed).unwrap(), data, "{algorithm:?}");
+            }
+            let mut ctx = CompressionContext::new(algorithm, 6);
+            assert!(ctx.compress(&text).unwrap().len() < text.len() / 4, "{algorithm:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_c_libraries_wrote_is_still_read() {
+        let text = reference_text();
+        assert_eq!(text.len(), 2880);
+        let mut lz4 = CompressionContext::new(CompressionAlgorithm::Lz4, 6);
+        assert_eq!(lz4.decompress(&hex::decode(LZ4_FROM_C).unwrap()).unwrap(), text);
+        let mut zstd = CompressionContext::new(CompressionAlgorithm::Zstd, 6);
+        assert_eq!(zstd.decompress(&hex::decode(ZSTD_FROM_C).unwrap()).unwrap(), text);
+    }
+
+    #[test]
+    fn lz4_is_written_as_the_c_library_wrote_it() {
+        // Four bytes of size, little endian, then one LZ4 block. The block need not be
+        // byte for byte the C library's; the layout must be.
+        let text = reference_text();
+        let mut ctx = CompressionContext::new(CompressionAlgorithm::Lz4, 6);
+        let compressed = ctx.compress(&text).unwrap();
+        assert_eq!(compressed[..4], (text.len() as u32).to_le_bytes());
+        assert_eq!(compressed[..4], hex::decode(LZ4_FROM_C).unwrap()[..4]);
+    }
+
+    #[test]
+    fn a_decoder_is_not_talked_into_a_huge_allocation_or_a_panic() {
+        let mut lz4 = CompressionContext::new(CompressionAlgorithm::Lz4, 6);
+        let mut zstd = CompressionContext::new(CompressionAlgorithm::Zstd, 6);
+
+        // Four bytes that state 4 GiB.
+        assert!(lz4.decompress(&[0xff, 0xff, 0xff, 0xff, 0x00]).is_err());
+        // A stated size one above the bound.
+        let mut over = ((MAX_DECOMPRESSED_SIZE + 1) as u32).to_le_bytes().to_vec();
+        over.push(0);
+        assert!(lz4.decompress(&over).is_err());
+
+        // A stated size smaller than the block really holds.
+        let mut short = hex::decode(LZ4_FROM_C).unwrap();
+        short[..4].copy_from_slice(&100u32.to_le_bytes());
+        assert!(lz4.decompress(&short).is_err());
+
+        // Truncated and nonsense input, at every length.
+        let good_lz4 = hex::decode(LZ4_FROM_C).unwrap();
+        let good_zstd = hex::decode(ZSTD_FROM_C).unwrap();
+        for cut in 0..good_lz4.len() {
+            let _ = lz4.decompress(&good_lz4[..cut]);
+        }
+        for cut in 0..good_zstd.len() {
+            assert!(zstd.decompress(&good_zstd[..cut]).is_err(), "cut at {cut}");
+        }
+        for i in 0..good_zstd.len() {
+            let mut flipped = good_zstd.clone();
+            flipped[i] ^= 0x55;
+            let _ = zstd.decompress(&flipped);
+        }
+        for i in 0..good_lz4.len() {
+            let mut flipped = good_lz4.clone();
+            flipped[i] ^= 0x55;
+            let _ = lz4.decompress(&flipped);
+        }
+        assert!(zstd.decompress(b"not a zstandard frame").is_err());
     }
 
     #[test]

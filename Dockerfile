@@ -11,14 +11,12 @@
 #   docker build -t qssh-hardened --build-arg SECURITY_TIER=t3 --build-arg FEATURES=sftp,quantum-native .
 
 # ── Stage 1: Build ────────────────────────────────────────────────
-FROM rust:1.85-slim-bookworm AS builder
+FROM rust:1.87-slim-bookworm AS builder
 
 ARG FEATURES="sftp,hybrid-kex"
 ARG STRIP="true"
 
 RUN apt-get update && apt-get install -y \
-    pkg-config \
-    libssl-dev \
     libgmp-dev \
     libc6-dev \
     build-essential \
@@ -63,7 +61,6 @@ FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y \
     ca-certificates \
-    libssl3 \
     libgmp10 \
     && rm -rf /var/lib/apt/lists/*
 

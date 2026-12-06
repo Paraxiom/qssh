@@ -36,31 +36,19 @@ impl EtsiQkdClient {
     ) -> Result<Self> {
         log::info!("Creating ETSI QKD client for endpoint: {}", endpoint);
 
-        let mut client_builder = Client::builder();
+        let mut client_builder = crate::http::client_builder();
 
         // Load client certificate and key
         if cert_path.exists() {
             // Check if it's a PKCS#12 file (.p12)
             if cert_path.extension().and_then(|s| s.to_str()) == Some("p12") {
-                log::info!("Loading PKCS#12 certificate from {:?}", cert_path);
-                let pkcs12_data = fs::read(cert_path)
-                    .map_err(|e| QsshError::Qkd(format!("Failed to read PKCS#12: {}", e)))?;
-
-                // Get PKCS#12 password from environment variable
-                let password = std::env::var("QSSH_PKCS12_PASSWORD")
-                    .unwrap_or_default();
-
-                match reqwest::Identity::from_pkcs12_der(&pkcs12_data, &password) {
-                    Ok(identity) => {
-                        log::info!("Successfully loaded PKCS#12 certificate");
-                        client_builder = client_builder.identity(identity);
-                    }
-                    Err(e) => {
-                        return Err(QsshError::Qkd(format!(
-                            "Failed to load PKCS#12 certificate. Set QSSH_PKCS12_PASSWORD environment variable. Error: {}", e
-                        )));
-                    }
-                }
+                // Reading a PKCS#12 file was the work of the system's TLS library
+                // (OpenSSL on Linux), which qssh no longer links.
+                return Err(QsshError::Qkd(format!(
+                    "{:?} is a PKCS#12 file, which this version does not read. Give the \
+                     certificate and its key as two PEM files",
+                    cert_path
+                )));
             } else if key_path.exists() {
                 // Load separate cert and key files
                 log::info!("Loading client certificate from {:?}", cert_path);
@@ -71,7 +59,13 @@ impl EtsiQkdClient {
                     .map_err(|e| QsshError::Qkd(format!("Failed to read key: {}", e)))?;
 
                 log::info!("Creating identity from certificate and key");
-                let identity = reqwest::Identity::from_pkcs8_pem(&cert_data, &key_data)
+                // One buffer holding the certificate chain, then the key, both PEM.
+                let mut pem = cert_data;
+                if !pem.ends_with(b"\n") {
+                    pem.push(b'\n');
+                }
+                pem.extend_from_slice(&key_data);
+                let identity = reqwest::Identity::from_pem(&pem)
                     .map_err(|e| QsshError::Qkd(format!("Failed to create identity: {}", e)))?;
                 
                 client_builder = client_builder.identity(identity);
@@ -93,9 +87,9 @@ impl EtsiQkdClient {
         // Only accept invalid certs if explicitly opted in (for lab/testing with self-signed certs)
         if std::env::var("QSSH_ALLOW_INSECURE_TLS").as_deref() == Ok("1") {
             log::warn!("TLS certificate validation DISABLED via QSSH_ALLOW_INSECURE_TLS");
-            client_builder = client_builder
-                .danger_accept_invalid_certs(true)
-                .danger_accept_invalid_hostnames(true);
+            // With rustls this turns off every check of the server's certificate,
+            // its name included.
+            client_builder = client_builder.danger_accept_invalid_certs(true);
         }
 
         let client = client_builder.build()

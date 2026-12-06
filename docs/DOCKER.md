@@ -192,6 +192,10 @@ docker run -p 22222:22222 \
   qssh:latest
 ```
 
+An https address needs an image built with the `https` feature
+(`--build-arg FEATURES="sftp,https"`). The default image has no TLS library and
+refuses an https address with a message that says so.
+
 ## Development and Testing
 
 ### Development Mode

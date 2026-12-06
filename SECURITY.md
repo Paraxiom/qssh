@@ -51,6 +51,8 @@ Found in the same 2026-10-14 review, lower severity, open:
   client rekeys, on a timer), ML-KEM keys are decoded without the FIPS 203
   input checks, session and identity keys are not zeroized, and identity key
   files are not encrypted.
-- Not zero C: zstd and lz4 compile C code into the binaries; on Linux,
-  reqwest's native-tls (QRNG and QKD HTTP clients) builds openssl-sys
-  against the system OpenSSL; the `qkd` feature adds blake3 C code.
+- The optional `https` feature (which `qkd` turns on) does its TLS with
+  rustls and the rustls-rustcrypto provider: all Rust, and a pre-release
+  whose authors write that it is not for production. The default build has
+  no TLS library and makes plain http requests only; the qssh protocol
+  itself never used TLS.

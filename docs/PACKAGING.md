@@ -16,7 +16,7 @@ tree is required.
 | `/usr/share/doc/qssh/` | README + this file |
 
 `depends = "$auto"` lets cargo-deb compute the shared-library dependencies from
-the compiled binaries (e.g. `libssl`, `libc6`) — no manual dependency list to
+the compiled binaries (`libc6` and `libgcc-s1`; no `libssl` since qssh stopped linking OpenSSL) — no manual dependency list to
 keep in sync.
 
 ## Build it
