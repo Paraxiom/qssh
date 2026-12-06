@@ -1,4 +1,39 @@
 # Changelog
+## Unreleased
+
+### No C in what qssh is built from (2026-12-06)
+
+Up to 0.7.1 three things brought C into the binaries: the `zstd` and `lz4`
+crates, which compile the C libraries, and `reqwest` with `native-tls`,
+which links OpenSSL on Linux. All three are gone. Same protocol (0.5).
+
+- **Compression is in Rust.** `lz4_flex` and `ruzstd` replace `lz4` and
+  `zstd`. The formats are unchanged: the tests read what the C libraries
+  wrote. The Rust zstd encoder has one level, close to level 1 of the C
+  library, so its output is larger than before. Both decoders now refuse to
+  produce more than 64 MiB. (No connection uses compression today: nothing
+  calls `set_compression`.)
+- **The default build has no TLS library.** qssh's own protocol never used
+  one. Its few web requests (a random number endpoint, the guard's judge)
+  are plain http by default, and an https address is refused with a message
+  that says to build with `--features https`. The guard refuses an https
+  judge at start, and does not fall back to sending log lines in the clear.
+- **New `https` feature**, which `qkd` turns on: TLS in Rust, rustls with
+  the `rustls-rustcrypto` provider. That provider is a pre-release and its
+  authors write that it is not for production.
+- **`qkd`: PEM files only.** A PKCS#12 client certificate (`.p12`) is no
+  longer read; reading it was OpenSSL's work. `QSSH_ALLOW_INSECURE_TLS=1`
+  now turns off every check of the server's certificate, its name included.
+  The unused `winterfell` dependency, which brought `blake3` and its C code,
+  is removed.
+- **SFTP listings give the modification time in UTC**, no longer in the
+  server's time zone: local time needed `chrono`'s clock feature, whose
+  dependencies include code that is not Rust.
+- `scripts/check-zero-c.sh` fails if any crate in the graph compiles or
+  binds C, for the default, no default and all feature sets, and CI runs it.
+- Needs Rust 1.87 or later (`ruzstd`). The Docker image builds on 1.87 and
+  no longer installs `libssl`.
+
 ## 0.7.1 (2026-12-03)
 
 One defect of 0.7.0 on Linux servers, found the day it was released. Same

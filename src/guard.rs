@@ -337,6 +337,9 @@ impl Settings {
                          login names; to send them elsewhere, say JudgeOffMachine yes"
                     ));
                 }
+                // A build without TLS refuses an https judge here, at start, and does
+                // not fall back to sending the lines in the clear.
+                crate::http::check_url(&endpoint).map_err(|why| format!("Judge: {why}"))?;
                 s.judge = Some(JudgeSettings {
                     endpoint,
                     model,
@@ -1025,7 +1028,20 @@ mod tests {
         let text = "Judge https://api.example.com\nJudgeModel small\n";
         let refusal = Settings::parse(text).unwrap_err();
         assert!(refusal.contains("JudgeOffMachine"), "{refusal}");
+        let text = "Judge http://api.example.com\nJudgeModel small\n";
         assert!(Settings::parse(&format!("{text}JudgeOffMachine yes\n")).is_ok());
+    }
+
+    #[test]
+    fn an_https_judge_needs_a_build_that_has_tls() {
+        let text = "Judge https://api.example.com\nJudgeModel small\nJudgeOffMachine yes\n";
+        let answer = Settings::parse(text);
+        if crate::http::HTTPS {
+            assert!(answer.is_ok());
+        } else {
+            let refusal = answer.unwrap_err();
+            assert!(refusal.contains("--features https"), "{refusal}");
+        }
     }
 
     #[test]

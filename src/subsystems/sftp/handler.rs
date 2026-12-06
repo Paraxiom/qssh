@@ -175,9 +175,10 @@ fn format_longname(filename: &str, metadata: &std::fs::Metadata) -> String {
     let gid = metadata.gid();
     let size = metadata.len();
 
-    // Format modification time
+    // Format modification time, in UTC. (The machine's own time zone would need
+    // chrono's "clock" feature, whose dependencies include code that is not Rust.)
     let mtime = metadata.mtime();
-    let datetime = chrono::DateTime::<chrono::Local>::from(
+    let datetime = chrono::DateTime::<chrono::Utc>::from(
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime as u64)
     );
     let time_str = datetime.format("%b %e %H:%M").to_string();

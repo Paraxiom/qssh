@@ -66,6 +66,14 @@ ls -la ~/qkd_client/certificate/Basejump/
 cargo build --release --features qkd
 ```
 
+The `qkd` feature turns on `https`: TLS in Rust (rustls with the
+rustls-rustcrypto provider, a pre-release whose authors write that it is not
+for production). The client certificate and its key are given as two PEM
+files; a PKCS#12 file (`.p12`) is no longer read, since reading it was the
+work of OpenSSL. To convert one:
+`openssl pkcs12 -in client.p12 -nokeys -out client_cert.pem` and
+`openssl pkcs12 -in client.p12 -nocerts -nodes -out client_key.pem`.
+
 ## Usage
 
 ### Basic Connection with QKD

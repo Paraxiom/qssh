@@ -58,3 +58,15 @@ jobs:
       - name: Clippy
         run: cargo clippy -- -D warnings
         continue-on-error: true  # Advisory for now
+
+  zero-c:
+    name: No C in the dependency graph
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check that no crate compiles or binds C
+        run: ./scripts/check-zero-c.sh

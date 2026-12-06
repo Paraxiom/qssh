@@ -39,6 +39,7 @@ pub mod multiplex;
 pub mod proxy;
 pub mod known_hosts;
 pub mod compression;
+pub mod http;
 pub mod session;
 pub mod certificate;
 #[cfg(feature = "gssapi")]

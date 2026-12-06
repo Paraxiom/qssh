@@ -2,6 +2,7 @@
 name = "qssh"
 version = "0.7.1"
 edition = "2021"
+rust-version = "1.87"
 authors = ["Paraxiom"]
 license = "GPL-3.0-only"
 description = "Post-quantum secure shell in Rust with its own protocol: ML-KEM-1024 key exchange, Falcon-512 server and user authentication"
@@ -72,7 +73,8 @@ hex = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 rpassword = "7.3"
 whoami = "1.5"
-chrono = { version = "0.4", features = ["serde"] }
+# No "clock" feature: it brings iana-time-zone, whose Haiku backend compiles C++.
+chrono = { version = "0.4", default-features = false, features = ["std", "now", "serde"] }
 
 # Logging
 log = "0.4"
@@ -88,16 +90,19 @@ byteorder = "1.5"
 
 # Network
 libp2p = { version = "0.54", optional = true }
-reqwest = { version = "0.12", features = ["json", "native-tls"] }
+# Plain http only by default: no TLS library, so no OpenSSL. The "https" feature adds TLS in Rust.
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
+rustls-rustcrypto = { version = "=0.1.0-pre.0", optional = true }
 
 # Compression
 flate2 = "1.0"
-zstd = "0.13"
-lz4 = "1.24"
+# Compression in Rust (the zstd and lz4 crates compile the C libraries).
+ruzstd = "0.9"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 
 # QKD integration (disabled for now - path doesn't exist)
 # qkd_client = { path = "../qkd_client", optional = true }
-winterfell = { version = "0.12.0", optional = true }
 
 # Terminal handling
 termios = "0.3"
@@ -167,7 +172,12 @@ gssapi = [
 ] # STUB — placeholder only, all operations return errors. Requires GSSAPI library integration.
 multiplex = [] # Incomplete
 libp2p-transport = ["libp2p"]
-qkd = ["winterfell"] # qkd_client disabled until path exists
+# TLS for the web requests qssh makes (a random number endpoint, the guard's judge, the
+# key manager under "qkd"). Off by default: the default build has no TLS library at all.
+# It is rustls with the RustCrypto provider, which is all Rust but a pre-release whose
+# authors say it is not for production. See README, "Dependencies".
+https = ["reqwest/rustls-tls-webpki-roots-no-provider", "dep:rustls", "dep:rustls-rustcrypto"]
+qkd = ["https"] # qkd_client disabled until path exists
 quantum-native = [] # Experimental 768-byte indistinguishable frames
 hybrid-kex = ["x25519-dalek"] # X25519+ML-KEM hybrid key exchange
 

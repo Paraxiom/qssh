@@ -123,6 +123,7 @@ export QSSH_DEFAULT_TIER=2
 export QSSH_TIER=auto
 
 # Configure quantum resources
+# (an https address needs a build made with `--features https`; the default build has no TLS)
 export QSSH_QRNG_ENDPOINT=https://qrng.example.com
 export QSSH_QKD_ENDPOINT=qkd://alice.quantum.net
 ```
