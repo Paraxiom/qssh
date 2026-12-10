@@ -3,7 +3,7 @@
 #
 # Build args for per-user/org customization:
 #   SECURITY_TIER   - minimum tier compiled in (t0|t1|t2|t3|t4|t5, default: all)
-#   FEATURES        - cargo features to enable (default: sftp,hybrid-kex)
+#   FEATURES        - cargo features to enable (default: sftp)
 #   STRIP           - strip debug symbols (default: true)
 #
 # Examples:
@@ -11,9 +11,9 @@
 #   docker build -t qssh-hardened --build-arg SECURITY_TIER=t3 --build-arg FEATURES=sftp,quantum-native .
 
 # ── Stage 1: Build ────────────────────────────────────────────────
-FROM rust:1.87-slim-bookworm AS builder
+FROM rust:1.89-slim-bookworm AS builder
 
-ARG FEATURES="sftp,hybrid-kex"
+ARG FEATURES="sftp"
 ARG STRIP="true"
 
 RUN apt-get update && apt-get install -y \
@@ -42,6 +42,10 @@ RUN mkdir -p src/bin examples && \
 # Copy real source
 COPY src/ src/
 COPY examples/ examples/
+
+# cargo goes by file times, and the placeholder build above is newer than the
+# files just copied: without this it keeps the placeholder programs.
+RUN find src examples -name '*.rs' -exec touch {} +
 
 # Build with selected features
 RUN cargo build --release --features "${FEATURES}" \
