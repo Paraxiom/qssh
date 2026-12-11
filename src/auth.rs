@@ -157,7 +157,10 @@ impl AuthorizedKeysManager {
 
         // Only accept quantum-safe key types
         if !key_type.starts_with("qssh-") {
-            log::warn!("Ignoring non-quantum-safe key type: {}", key_type);
+            // What the line holds is not written to the log: the file is
+            // the account's to choose, and it may be a link to a file that
+            // is no list of keys at all.
+            log::warn!("Ignoring a key line whose type is not a qssh one");
             return None;
         }
 
