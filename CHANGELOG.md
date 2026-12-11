@@ -59,6 +59,9 @@ feature).
 
 Found by a review of the code before this release. Every one of these
 defects is in 0.7.1 too.
+[SECURITY-ADVISORY-0.8.0.md](SECURITY-ADVISORY-0.8.0.md) says who is
+concerned and what to do; [SECURITY.md](SECURITY.md) lists what this
+release does not fix.
 
 - **`qsshd`: connections that never log in could end the daemon.** A
   connection that sent nothing was kept for ever, such connections were not
@@ -115,6 +118,14 @@ defects is in 0.7.1 too.
   of `qssh`, which is what a session sends to the remote shell.
 - The audit log is created for its owner alone. A file that is already
   there keeps its mode.
+- **The lock file names corrected versions of seven crates** for which
+  advisories were published: `serde_json` 1.0.157, `url` 2.5.9 (with
+  `form_urlencoded` 1.2.3) and `anyhow` 1.0.105, which every build
+  contains; `rustls` 0.23.49 and `rustls-webpki` 0.103.17, under `https`;
+  `crossbeam-epoch` 0.9.21 and `rustix` 1.1.6, which only the tests use.
+  It concerns builds made with `--locked`. Two advisories stay open, on
+  `tokio` and, under the optional `libp2p-transport` feature, on
+  `curve25519-dalek`: see SECURITY.md.
 
 For those who use qssh as a library: `QsshServerConfig` has two new public
 fields, `login_grace_time` and `max_startups`. Code that builds it with
