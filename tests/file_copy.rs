@@ -190,6 +190,20 @@ async fn files_and_directories_are_copied_whole_both_ways() {
         .await
         .unwrap();
     assert_ne!(mode(&here.join("tool-back-plain.sh")) & 0o100, 0);
+    //    A file that is its owner's alone stays so, both ways, without
+    //    `preserve`: the copy has the file's permissions less the file
+    //    mask, as with `scp`. (Until 0.8.0 it got the account's defaults
+    //    and arrived readable by everyone.)
+    let secret = here.join("secret.txt");
+    std::fs::write(&secret, b"for its owner alone\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    copy::upload_file(&client, &secret, &format!("{there_text}/secret-there.txt"), false).await.unwrap();
+    assert_eq!(mode(&there.join("secret-there.txt")), 0o600, "a private file arrived on the server open to others");
+    copy::download_file(&client, &format!("{there_text}/secret-there.txt"), &here.join("secret-back.txt"), false)
+        .await
+        .unwrap();
+    assert_eq!(mode(&here.join("secret-back.txt")), 0o600, "a private file arrived here open to others");
+    assert_eq!(std::fs::read(here.join("secret-back.txt")).unwrap(), b"for its owner alone\n");
 
     // 4. What cannot be copied is an error, and leaves nothing behind.
     let missing = copy::download_file(&client, &format!("{there_text}/no-such-file"), &here.join("nothing"), false).await;
