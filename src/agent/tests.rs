@@ -66,6 +66,23 @@ mod tests {
         let agent = QsshAgent::new(own.join("agent.sock"));
         assert!(timeout(Duration::from_millis(300), agent.start()).await.is_err());
         assert_eq!(std::fs::metadata(&own).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // Named through a link of one's own, that directory is still one's own.
+        let link = temp_dir.path().join("link");
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        assert!(prepare_socket_directory(&link.join("agent.sock")).is_ok());
+        // Through a link to the open one it is as open as before.
+        let to_open = temp_dir.path().join("to-open");
+        std::os::unix::fs::symlink(&open, &to_open).unwrap();
+        assert!(prepare_socket_directory(&to_open.join("agent.sock")).is_err());
+
+        // The agent's default directory is new each time and its owner's alone.
+        let (one, other) = (new_socket_directory().unwrap(), new_socket_directory().unwrap());
+        assert_ne!(one, other);
+        for made in [one, other] {
+            assert_eq!(std::fs::metadata(&made).unwrap().permissions().mode() & 0o777, 0o700);
+            std::fs::remove_dir(&made).unwrap();
+        }
     }
 
     /// Without `QSSH_AUTH_SOCK` there is no agent. Until 0.8.0 the client

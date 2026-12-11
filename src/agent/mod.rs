@@ -3,7 +3,7 @@
 //! Provides key management and signing services for QSSH clients
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::net::{UnixListener, UnixStream};
@@ -145,34 +145,8 @@ impl QsshAgent {
         }
 
         // The socket's directory: made for its owner alone if it is not
-        // there, and refused if it is somebody else's. Until 0.8.0 any
-        // directory that was there was used, and the default one is
-        // `/tmp/qssh-agent-<pid>`: another user of the machine who made
-        // those directories first owned the place of the socket, could put
-        // a socket of their own there, and was then sent the private keys
-        // that `qssh-add` adds.
-        if let Some(parent) = self.socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-            if !parent.exists() {
-                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
-            }
-            let metadata = std::fs::metadata(parent)?;
-            let me = unsafe { libc::geteuid() };
-            let others_write = metadata.mode() & 0o022 != 0;
-            let sticky = metadata.mode() & 0o1000 != 0;
-            if !metadata.is_dir()
-                || (metadata.uid() != me && metadata.uid() != 0)
-                || (others_write && !sticky)
-            {
-                return Err(QsshError::Config(format!(
-                    "the agent's socket would be in {}, which belongs to uid {} with mode {:o}: \
-                     others could replace the socket. Give a directory of your own",
-                    parent.display(),
-                    metadata.uid(),
-                    metadata.mode() & 0o7777
-                )));
-            }
-        }
+        // there, and refused if it is somebody else's.
+        prepare_socket_directory(&self.socket_path)?;
 
         // Bind to Unix socket
         let listener = UnixListener::bind(&self.socket_path)?;
@@ -600,6 +574,81 @@ fn compute_fingerprint(public_key: &[u8]) -> String {
         .map(|chunk| chunk.join(""))
         .collect::<Vec<_>>()
         .join(":")
+}
+
+/// Makes sure the directory of an agent's socket is one where nobody else
+/// can put another socket under the same name: made for its owner alone
+/// (mode 0700) if it is not there, and refused if it is another account's,
+/// if others may write it (and it is not sticky), or if it is named
+/// through a link that another account made.
+///
+/// Until 0.8.0 any directory that was there was used, and the default one
+/// was `/tmp/qssh-agent-<pid>`: another user of the machine who made those
+/// directories first owned the place of the socket, could put a socket of
+/// their own there, and was then sent the private keys that `qssh-add`
+/// adds.
+///
+/// The program calls this before it prints `QSSH_AUTH_SOCK=...`, not only
+/// in the agent it leaves running: that one has nowhere to say that it
+/// refused, and the shell would be left with the name of a socket that is
+/// not the agent's.
+pub fn prepare_socket_directory(socket_path: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let parent = match socket_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    if let Err(e) = std::fs::symlink_metadata(parent) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e.into());
+        }
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+    }
+    let me = unsafe { libc::geteuid() };
+    let named = std::fs::symlink_metadata(parent)?;
+    if named.file_type().is_symlink() && named.uid() != me && named.uid() != 0 {
+        return Err(QsshError::Config(format!(
+            "the agent's socket would be in {}, which is a link that uid {} made and can point \
+             elsewhere. Give a directory of your own",
+            parent.display(),
+            named.uid()
+        )));
+    }
+    let metadata = std::fs::metadata(parent)?;
+    let others_write = metadata.mode() & 0o022 != 0;
+    let sticky = metadata.mode() & 0o1000 != 0;
+    if !metadata.is_dir()
+        || (metadata.uid() != me && metadata.uid() != 0)
+        || (others_write && !sticky)
+    {
+        return Err(QsshError::Config(format!(
+            "the agent's socket would be in {}, which belongs to uid {} with mode {:o}: \
+             others could replace the socket. Give a directory of your own",
+            parent.display(),
+            metadata.uid(),
+            metadata.mode() & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+/// A new directory for an agent's socket, for its owner alone, under a
+/// name that could not be known beforehand: `/tmp/qssh-agent-<random>`.
+/// It is made by this call or the call fails; a directory (or a link)
+/// that is already there is never used.
+pub fn new_socket_directory() -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let mut last = None;
+    for _ in 0..8 {
+        let dir = PathBuf::from(format!("/tmp/qssh-agent-{:016x}", rand::random::<u64>()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(QsshError::Io(last.unwrap_or_else(|| std::io::Error::other("no directory was made"))))
 }
 
 /// Agent client for communicating with the agent

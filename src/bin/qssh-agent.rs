@@ -38,15 +38,11 @@ async fn main() {
             .init();
     }
 
-    // Determine socket path
-    let socket_path = args.socket.unwrap_or_else(|| {
-        format!("/tmp/qssh-agent-{}/agent.sock", std::process::id())
-    });
-
-    let socket_path = PathBuf::from(&socket_path);
-
     if args.kill {
         // Kill existing agent
+        let socket_path = PathBuf::from(args.socket.unwrap_or_else(|| {
+            format!("/tmp/qssh-agent-{}/agent.sock", std::process::id())
+        }));
         if socket_path.exists() {
             std::fs::remove_file(&socket_path).ok();
             println!("Agent killed");
@@ -55,6 +51,26 @@ async fn main() {
         }
         return;
     }
+
+    // Determine socket path: the one that was given, in a directory that
+    // nobody else can put a socket in, or else in a new directory of the
+    // agent's own. This is settled here, before anything is printed for
+    // the shell to evaluate: the agent that is left running below has no
+    // way to say that it refused its directory.
+    let prepared = match args.socket {
+        Some(given) => {
+            let path = PathBuf::from(given);
+            qssh::agent::prepare_socket_directory(&path).map(|()| path)
+        }
+        None => qssh::agent::new_socket_directory().map(|dir| dir.join("agent.sock")),
+    };
+    let socket_path = match prepared {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("qssh-agent: {}", e);
+            std::process::exit(1);
+        }
+    };
 
     // Create agent
     let agent = QsshAgent::new(socket_path.clone());
