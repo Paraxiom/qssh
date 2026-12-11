@@ -175,7 +175,7 @@ pub async fn upload_file(client: &QsshClient, local: &Path, remote: &str, preser
     let name = file_name_of(local)?;
     let exact = preserve.then(|| Attributes { mode, mtime: mtime_of(&metadata) });
     let mut file = tokio::fs::File::open(local).await?;
-    upload_stream(client, &mut file, size, &name, remote, exact, mode & 0o111 != 0)
+    upload_as(client, &mut file, size, &name, remote, exact, mode & 0o111 != 0, Some(mode))
         .await
         .map_err(|e| QsshError::Protocol(format!("{}: {e}", local.display())))
 }
@@ -198,21 +198,51 @@ pub async fn upload_stream(
     exact: Option<Attributes>,
     executable: bool,
 ) -> Result<u64> {
-    let finish = match exact {
-        Some(attributes) => format!(
+    upload_as(client, input, size, name, remote, exact, executable, None).await
+}
+
+/// `upload_stream`, with the permissions of the file that is copied when
+/// there is one (`mode`). Without `exact` the copy then gets those
+/// permissions less the account's file mask on the server, as `scp` gives.
+/// Until 0.8.0 it got the account's defaults whatever the file's were: a
+/// file that was its owner's alone arrived readable by everyone.
+///
+/// While it arrives the copy is its owner's alone, under a name that is not
+/// reused: the shell refuses to write into a file or a link that is already
+/// there (`set -C`).
+#[allow(clippy::too_many_arguments)]
+async fn upload_as(
+    client: &QsshClient,
+    input: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+    size: u64,
+    name: &str,
+    remote: &str,
+    exact: Option<Attributes>,
+    executable: bool,
+    mode: Option<u32>,
+) -> Result<u64> {
+    // `$m` is the account's file mask, read by the script below.
+    let masked = |mode: u32| {
+        format!("chmod \"$(printf '%o' $(( 0{:o} & ~0$m & 0777 )))\" \"$t\" || exit 1\n", mode & 0o777)
+    };
+    let finish = match (exact, mode) {
+        (Some(attributes), _) => format!(
             "chmod {:o} \"$t\" || exit 1\nTZ=UTC touch -t {} \"$t\" || exit 1\n",
             attributes.mode & 0o777,
             touch_stamp(attributes.mtime)
         ),
-        None if executable => "chmod +x \"$t\" || exit 1\n".to_string(),
-        None => String::new(),
+        (None, Some(mode)) => masked(mode),
+        // No file to take them from: the account's defaults.
+        (None, None) => masked(if executable { 0o777 } else { 0o666 }),
     };
     // The count is the proof that the whole file arrived: a connection cut
     // in the middle ends `cat` like the end of the file does.
     let script = format!(
         "d={dest}\nif [ -d \"$d\" ]; then d=\"$d\"/{name}; fi\nt=\"$d.qscp-part.$$\"\n\
-         trap 'rm -f \"$t\"' EXIT\n\
-         cat > \"$t\" || exit 1\n\
+         made=\ntrap 'if [ -n \"$made\" ]; then rm -f \"$t\"; fi' EXIT\n\
+         m=$(umask) || exit 1\numask 077\nset -C\n\
+         {{ made=1; cat; }} > \"$t\" || exit 1\n\
+         set +C\numask \"$m\"\n\
          n=$(wc -c < \"$t\") || exit 1\n\
          n=$((n))\n\
          if [ \"$n\" -ne {size} ]; then echo \"incomplete: $n of {size} bytes arrived\" >&2; exit 1; fi\n\
@@ -276,12 +306,22 @@ async fn download_word(client: &QsshClient, word: &str, shown: &str, local: &Pat
     };
     let part = {
         let mut name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-        name.push(format!(".qscp-part.{}", std::process::id()));
+        name.push(format!(".qscp-part.{}.{:016x}", std::process::id(), rand::random::<u64>()));
         dest.with_file_name(name)
     };
 
     let result = async {
-        let mut file = tokio::fs::File::create(&part).await?;
+        // A new file under a name nobody could know, never a file or a link
+        // that is already there, and with the permissions of the file on
+        // the server (less the file mask, as `scp` gives) from the moment it
+        // exists. Until 0.8.0 the name was predictable, a link of that name
+        // was followed, and the copy of a file that was its owner's alone
+        // was readable by everyone.
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(mode & 0o777);
+        let mut file = options.open(&part).await?;
         let mut err = Vec::new();
         let status = client
             .exec_stream(&under_sh(&format!("exec cat < {word}")), None, &mut file, &mut err)
