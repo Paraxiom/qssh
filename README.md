@@ -33,6 +33,16 @@ servers:** a shell session fed from a pipe (`echo command | qssh host`)
 could stay open after its input had ended. It is not a security defect.
 0.7.1 and 0.7.0 work with each other; upgrade the servers.
 
+**0.8.0 (2026-12-10, same protocol) takes the C code out of what qssh is
+built from:** the two compression libraries and, on Linux, OpenSSL. Four
+things change for those who used them: an https address needs a build made
+with `--features https`; the `qkd` feature reads PEM files and no longer a
+PKCS#12 file; SFTP listings give times in UTC; building needs Rust 1.87 or
+later (1.89 with `https`). It also corrects security defects that 0.7.1
+has too, on servers and on clients; one of the fixes refuses an
+`authorized_keys` file that others may write, so read "Security fixes"
+before upgrading a server. Details: [CHANGELOG.md](CHANGELOG.md).
+
 ## Security notice (2026-10-15): upgrade to 0.6.0
 
 **qssh 0.5.0 and earlier have critical security defects.** Certificate login
@@ -78,7 +88,7 @@ key switch and a single reader; both ends must run 0.5.0.
 | **Tests** | Library unit tests and integration tests (`cargo test`), run in CI |
 | **Lean 4** | 71 lemmas on parameter and structural conformance, zero sorries, Mathlib v4.27.0. Not proofs of protocol security. |
 | **Patents** | None. Patent-free by design. |
-| **Dependencies** | Rust code, no OpenSSH fork. No crate qssh is built from compiles or binds C, under any feature set: `scripts/check-zero-c.sh` checks it and CI runs it. Compression is in Rust (`flate2` on `miniz_oxide`, `ruzstd`, `lz4_flex`). The default build has no TLS library at all: its web requests (a random number endpoint, the guard's judge) are plain http, and an https address is refused with a message that says so. The optional `https` feature, which `qkd` turns on, adds TLS in Rust: `rustls` with the `rustls-rustcrypto` provider, a pre-release whose authors write that it is not for production. The binaries still link the operating system's own libraries, as every Rust program does: its C library, and on macOS two system frameworks that the `whoami` crate calls. Needs Rust 1.87 or later. |
+| **Dependencies** | Rust code, no OpenSSH fork. On Linux and macOS, no crate qssh is built from compiles C or wraps a C library, under any feature set: `scripts/check-zero-c.sh` looks for the known ones by name and CI runs it. Compression is in Rust (`flate2` on `miniz_oxide`, `ruzstd`, `lz4_flex`). The default build has no TLS library at all: the web requests in its code (the guard's judge, and a client for a random number endpoint that no program calls) are plain http, and an https address is refused with a message that says so. The optional `https` feature, which `qkd` turns on, adds TLS in Rust: `rustls` with the `rustls-rustcrypto` provider, a pre-release whose authors write that it is not for production. The binaries still link the operating system's own libraries, as every Rust program does: its C library, and on macOS two system frameworks that the `whoami` crate calls. Needs Rust 1.87 or later, 1.89 with the `https` feature. |
 | **Other harnesses** | Kani and Verus harnesses exist in `kani-proofs/` and `verus-proofs/`; they are not run in CI and no claim rests on them. |
 
 ## Where qssh Stands
