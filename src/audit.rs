@@ -114,9 +114,14 @@ impl AuditLogger {
             .map_err(std::io::Error::other)?;
 
         use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        // For its owner alone when it is created: the records name accounts
+        // and addresses. (Until 0.8.0 the file mask decided, which usually
+        // let everyone read it. A file that is already there keeps its mode.)
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(&self.path)?;
         writeln!(file, "{}", line)?;
         Ok(())
@@ -162,6 +167,19 @@ mod tests {
         assert_eq!(e3.event, "disconnect");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The records name accounts and addresses. Until 0.8.0 the file was
+    /// created with whatever the file mask gave, usually readable by all.
+    #[tokio::test]
+    async fn a_new_audit_log_is_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let logger = AuditLogger::new(path.clone());
+        logger.log("connect", None, Some("127.0.0.1:1"), None, true).await;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "others than its owner can read the audit log (mode {mode:o})");
     }
 
     #[tokio::test]
