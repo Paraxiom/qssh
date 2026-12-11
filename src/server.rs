@@ -1134,8 +1134,10 @@ async fn handle_channel_message(
             audit.log("agent_forward", Some(username), None, None, true).await;
 
             // A new private directory per request (never an existing one:
-            // the name is unpredictable and creation fails if it exists),
-            // owned by the login's account so its shell can reach the socket.
+            // the name is unpredictable and creation fails if it exists).
+            // It becomes the account's, so that its shell can reach the
+            // socket, but only once the socket is in it and is the
+            // account's too: see below.
             let account = crate::account::Account::lookup(username)?;
             let socket_dir = {
                 use std::os::unix::fs::DirBuilderExt;
@@ -1143,7 +1145,6 @@ async fn handle_channel_message(
                 rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut suffix);
                 let dir = format!("/tmp/qssh-agent-{}-{}", std::process::id(), hex::encode(suffix));
                 std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-                account.give(std::path::Path::new(&dir))?;
                 dir
             };
             let socket_path = format!("{}/agent.{}", socket_dir, channel_id);
@@ -1159,7 +1160,16 @@ async fn handle_channel_message(
                             std::fs::Permissions::from_mode(0o600),
                         );
                     }
+                    // The socket first, the directory last. While the
+                    // directory is the daemon's alone nobody else can put
+                    // anything in it. Until 0.8.0 the directory was given
+                    // away first: the account could then replace the socket
+                    // by a link to any file between the moment the daemon
+                    // made it and the moment the daemon changed its mode
+                    // and its owner, and a daemon that runs as root handed
+                    // that file to the account.
                     account.give(std::path::Path::new(&socket_path))?;
+                    account.give(std::path::Path::new(&socket_dir))?;
 
                     log::info!("Agent forwarding socket created: {}", socket_path);
 
@@ -1212,6 +1222,7 @@ async fn handle_channel_message(
                 }
                 Err(e) => {
                     log::error!("Failed to create agent socket: {}", e);
+                    let _ = std::fs::remove_dir(&socket_dir);
                 }
             }
         }
