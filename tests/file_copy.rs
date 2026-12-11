@@ -204,6 +204,18 @@ async fn files_and_directories_are_copied_whole_both_ways() {
         .unwrap();
     assert_eq!(mode(&here.join("secret-back.txt")), 0o600, "a private file arrived here open to others");
     assert_eq!(std::fs::read(here.join("secret-back.txt")).unwrap(), b"for its owner alone\n");
+    // A file older than 1970 is received like any other, with 1970 as
+    // its time when the time is asked for.
+    let old = there.join("old.txt");
+    std::fs::write(&old, b"old\n").unwrap();
+    let long_ago = UNIX_EPOCH - Duration::from_secs(315_619_200);
+    std::fs::File::options().write(true).open(&old).unwrap().set_modified(long_ago).unwrap();
+    for (name, preserve) in [("old-back.txt", false), ("old-back-exact.txt", true)] {
+        let got = copy::download_file(&client, &format!("{there_text}/old.txt"), &here.join(name), preserve).await;
+        assert!(got.is_ok(), "a file older than 1970 was not received: {got:?}");
+        assert_eq!(std::fs::read(here.join(name)).unwrap(), b"old\n");
+    }
+    assert_eq!(mtime(&here.join("old-back-exact.txt")), 0);
 
     // 4. What cannot be copied is an error, and leaves nothing behind.
     let missing = copy::download_file(&client, &format!("{there_text}/no-such-file"), &here.join("nothing"), false).await;
