@@ -22,6 +22,7 @@ include = [
     "/CHANGELOG.md",
     "/SECURITY.md",
     "/SECURITY-ADVISORY-0.6.0.md",
+    "/SECURITY-ADVISORY-0.8.0.md",
     "/LICENSE*",
     "/packaging/qsshd.service",
     "/packaging/qsshd.env",
