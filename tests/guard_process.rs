@@ -315,6 +315,40 @@ fn a_judge_that_says_normal_cancels_no_rule() {
     assert!(text(&out.stderr).contains("TRIPPED, rule refusals"));
 }
 
+/// The fixed rules do not wait for the judge. Until 0.8.0 the guard read
+/// nothing of the server's output while it waited for the judge's answer:
+/// a judge that was slow to answer delayed every rule by `JudgeTimeoutSecs`.
+#[test]
+fn a_judge_that_is_slow_to_answer_delays_no_rule() {
+    let bench = Bench::new();
+    // A judge that takes the question and does not answer.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            held.push(stream);
+        }
+    });
+    // Ordinary lines, which the judge is asked about one second later;
+    // then, while it is being asked, a login the rules refuse.
+    let server = bench.script(
+        "server.sh",
+        &format!(
+            "echo $$ > '{}'\necho '{CONNECTION}' >&2\necho '{LOGGED_IN}' >&2\nsleep 4\n\
+             echo '[t INFO  qssh::server] User root authenticated successfully' >&2\nexec sleep 60",
+            bench.path("server-pid").display()
+        ),
+    );
+    let settings = bench.settings(&format!(
+        "Judge {address}\nJudgeModel small\nJudgeEverySecs 1\nJudgeTimeoutSecs 30\n"
+    ));
+    let (out, took) = bench.guard(&settings, &server, Duration::from_secs(50));
+    assert_eq!(out.status.code(), Some(86), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("TRIPPED, rule"), "{}", text(&out.stderr));
+    assert!(took < Duration::from_secs(15), "the rule waited for the judge: {took:?}");
+}
+
 #[test]
 fn a_judge_that_cannot_be_reached_warns_or_stops_as_the_settings_say() {
     // A port nothing listens on.

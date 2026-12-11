@@ -338,7 +338,34 @@ async fn run(settings: Settings, server: Vec<String>) -> i32 {
                 let Some(judge) = settings.judge.as_ref() else { continue };
                 let shown: Vec<String> = recent.iter().cloned().collect();
                 unseen_by_judge = 0;
-                let asked = ask_judge(judge, &shown).await;
+                // While the judge is being asked the server's lines are
+                // still read and the fixed rules still decide. Until 0.8.0
+                // nothing was read until the judge had answered or its
+                // time (`JudgeTimeoutSecs`, up to ten minutes) had run
+                // out: a slow judge delayed every rule by that much.
+                let asking = ask_judge(judge, &shown);
+                tokio::pin!(asking);
+                let asked = loop {
+                    tokio::select! {
+                        answer = &mut asking => break answer,
+                        line = lines.recv() => {
+                            let Some(line) = line else {
+                                let status = child.wait().await;
+                                let code = status.ok().and_then(|s| s.code()).unwrap_or(1);
+                                say(&format!("the server ended by itself with status {code}"));
+                                return code;
+                            };
+                            if recent.len() == RECENT_LINES {
+                                recent.pop_front();
+                            }
+                            recent.push_back(line.clone());
+                            unseen_by_judge = unseen_by_judge.saturating_add(1);
+                            if let Some(t) = rules.observe(&read_line(&line), Instant::now()) {
+                                return trip(&mut child, &settings, t, &recent).await;
+                            }
+                        }
+                    }
+                };
                 let wanted = match &asked {
                     Ok(answer) => {
                         let verdict = read_verdict(answer);
