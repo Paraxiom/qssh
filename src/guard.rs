@@ -237,7 +237,7 @@ impl Settings {
     /// JudgeEverySecs     20
     /// JudgeTimeoutSecs   30
     /// JudgeFailure       warn                 # or: stop
-    /// JudgeOffMachine    no                   # yes: log lines may leave this machine
+    /// JudgeOffMachine    no                   # yes: log lines may leave this machine (https only)
     /// ```
     pub fn parse(text: &str) -> Result<Settings, String> {
         let mut s = Settings::default();
@@ -335,6 +335,17 @@ impl Settings {
                     return Err(format!(
                         "Judge {endpoint:?} is not on this machine. Log lines hold addresses and \
                          login names; to send them elsewhere, say JudgeOffMachine yes"
+                    ));
+                }
+                // On another machine: never in the clear. The lines hold
+                // addresses and login names, and the judge's answer is
+                // believed: over plain http anyone on the way reads the one
+                // and can give the other. (Until 0.8.0 `http://` was
+                // accepted with `JudgeOffMachine yes`.)
+                if endpoint.starts_with("http://") && !endpoint_is_local(&endpoint) {
+                    return Err(format!(
+                        "Judge {endpoint:?} is on another machine: log lines would travel in the \
+                         clear. A judge on another machine takes an https address"
                     ));
                 }
                 // A build without TLS refuses an https judge here, at start, and does
@@ -1028,8 +1039,17 @@ mod tests {
         let text = "Judge https://api.example.com\nJudgeModel small\n";
         let refusal = Settings::parse(text).unwrap_err();
         assert!(refusal.contains("JudgeOffMachine"), "{refusal}");
-        let text = "Judge http://api.example.com\nJudgeModel small\n";
-        assert!(Settings::parse(&format!("{text}JudgeOffMachine yes\n")).is_ok());
+        // On another machine, with the operator's word: over https only.
+        // (Until 0.8.0 `http://` was accepted: the lines went in the clear,
+        // and whoever was on the way could answer in the judge's place.)
+        for elsewhere in ["http://api.example.com", "http://192.168.1.44:11434"] {
+            let text = format!("Judge {elsewhere}\nJudgeModel small\nJudgeOffMachine yes\n");
+            let refusal = Settings::parse(&text).unwrap_err();
+            assert!(refusal.contains("in the clear"), "{refusal}");
+        }
+        // A judge on this machine is not concerned.
+        let text = "Judge http://127.0.0.1:11434\nJudgeModel small\nJudgeOffMachine yes\n";
+        assert!(Settings::parse(text).is_ok());
     }
 
     #[test]
