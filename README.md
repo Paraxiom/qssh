@@ -33,7 +33,7 @@ servers:** a shell session fed from a pipe (`echo command | qssh host`)
 could stay open after its input had ended. It is not a security defect.
 0.7.1 and 0.7.0 work with each other; upgrade the servers.
 
-**0.8.0 (2026-12-10, same protocol) takes the C code out of what qssh is
+**0.8.0 (2026-12-11, same protocol) takes the C code out of what qssh is
 built from:** the two compression libraries and, on Linux, OpenSSL. Four
 things change for those who used them: an https address needs a build made
 with `--features https`; the `qkd` feature reads PEM files and no longer a
@@ -44,7 +44,7 @@ has too, on servers and on clients; one of the fixes refuses an
 write: see the notice below.
 Details: [CHANGELOG.md](CHANGELOG.md).
 
-## Security notice: upgrade to 0.8.0
+## Security notice (2026-12-11): upgrade to 0.8.0
 
 **qssh 0.7.1 and earlier have security defects, in the server and in the
 client programs.** Anyone who can reach the port of a qsshd can end the

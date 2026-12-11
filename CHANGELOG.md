@@ -1,5 +1,5 @@
 # Changelog
-## 0.8.0 (2026-12-10): no C in what qssh is built from, and security fixes
+## 0.8.0 (2026-12-11): no C in what qssh is built from, and security fixes
 
 Up to 0.7.1 three things brought C into the binaries: the `zstd` and `lz4`
 crates, which compile the C libraries, and `reqwest` with `native-tls`,
