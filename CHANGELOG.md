@@ -6,9 +6,11 @@ crates, which compile the C libraries, and `reqwest` with `native-tls`,
 which links OpenSSL on Linux. All three are gone. Same protocol (0.5).
 
 This release also corrects security defects that 0.7.1 has too: see
-"Security fixes" below. Servers and clients should both be upgraded, and
-one of the fixes can lock an account out of a server (the `authorized_keys`
-line): read it before upgrading a server.
+"Security fixes" below. Servers and clients should both be upgraded. Two of
+the fixes change what a server accepts: one can lock an account out (the
+`authorized_keys` line), and one limits how many connections from one
+address may be logging in at the same time (the first line). Read both
+before upgrading a server.
 
 The number is 0.8.0 and not 0.7.2 because four things change for those who
 used them: an https address needs a build made with `--features https`, the
@@ -69,27 +71,48 @@ release does not fix.
   file descriptors the daemon exited, with every session open on it. A
   connection now has `--login-grace-time` seconds to log in (120 by
   default), at most `--max-startups` connections may be logging in at the
-  same time (100 by default), and an error of `accept` no longer ends the
-  daemon. One address can still hold all the places of `--max-startups`.
+  same time (100 by default), at most `--max-startups-per-source` of them
+  from one address (10 by default; one /64 of IPv6 addresses counts as one
+  address), and an error of `accept` no longer ends the daemon.
+  `--max-connections` is asked again when a login ends: connections that
+  were logging in at the same moment could pass it. **This changes
+  behaviour:** while ten connections from one address are logging in, one
+  more from that address is closed at once. Where many clients reach the
+  server from one address at the same moment, raise
+  `--max-startups-per-source`. With these defaults, ten addresses can still
+  hold all the places of `--max-startups`.
 - **`qsshd`: a session's terminal was inherited by other processes.** The
   descriptors of a session's terminal were inherited by every process the
   daemon started while the session lasted, another session's included.
-  They are now closed in every process the daemon starts.
+  They are now closed in every process the daemon starts. On Linux the
+  terminal is opened that way in one step. On other systems it takes two,
+  and a process that another session starts between the two still inherits
+  it.
 - **`qsshd`, agent forwarding:** the forwarded agent's socket was given to
   the account after its directory, by a call that follows links. The socket
   is now given first, and a link is never followed.
 - **`authorized_keys` is checked before it is read.** It must be an
   ordinary file of at most 1 MiB, owned by the account or by root, that
-  nobody but its owner may write. **This changes behaviour and can lock an
-  account out:** a file with mode 0664 or 0666 is now refused, as OpenSSH
-  refuses it. Run `chmod go-w` on each `authorized_keys` before upgrading a
-  server. What a refused line holds is no longer written to the log.
+  nobody but its owner may write. The same is asked of the directories it
+  is in, from its own (`.qssh`, or `.ssh`) up to the account's home, and of
+  those it is named through when the name is a link. **This changes
+  behaviour and can lock an account out:** a file with mode 0664 or 0666
+  is now refused, and so is a file whose directory or whose home has mode
+  0775 or 0777, as OpenSSH refuses them. Under a file mask of 002 those are
+  the modes that `mkdir` and an editor give. Before upgrading a server, run
+  `chmod go-w` on each account's home, on its `.qssh` and on its
+  `authorized_keys`. What a refused line holds is no longer written to the
+  log.
 - **`qssh -J` with `-P`** sent the destination's password to every jump
   host. Jump hosts are now logged in to with the key only.
 - **`qssh-agent`** refuses to put its socket in a directory that others
-  control, and a locked agent can no longer be locked again with another
-  passphrase. Without `QSSH_AUTH_SOCK`, `qssh-add` no longer tries a path
-  in `/tmp`: it says that the variable is not set.
+  control. It says so and prints nothing for the shell, so that
+  `eval $(qssh-agent)` is not left with the name of a socket the agent
+  refused. Its own directory is now `/tmp/qssh-agent-<random>`, which the
+  agent makes, and no longer `/tmp/qssh-agent-<pid>`. A locked agent can no
+  longer be locked again with another passphrase. Without
+  `QSSH_AUTH_SOCK`, `qssh-add` no longer tries a path in `/tmp`: it says
+  that the variable is not set.
 - **`qssh-keygen`** creates the private key file for its owner alone from
   the moment it exists, and replaces a file that is there instead of
   writing into it.
@@ -101,11 +124,16 @@ release does not fix.
 - **SFTP and `qscp -p`** no longer end with a panic on a file dated before
   1970 or on a time no clock holds. An SFTP read is answered with at most
   256 KiB, whatever length the client asks for. A connection whose task
-  panics no longer keeps its place in the server's table.
+  panics no longer keeps its place in the server's table. `qscp` receives a
+  file dated before 1970, which it could not; with `-p` the copy is dated
+  1970.
 - **Web requests** (the guard's judge, the random number client, the key
-  manager client) follow no redirect and read no proxy from the
-  environment.
-- **`qssh-guard`:** the fixed rules no longer wait for the judge's answer.
+  manager client) follow no redirect. A request to this machine uses no
+  proxy, whatever the environment names. A request to another machine uses
+  the proxy the environment names, as before.
+- **`qssh-guard`:** the fixed rules no longer wait for the judge's answer,
+  and neither does a request to stop: the guard stops the server and ends
+  at once.
 - **`qssh-guard`: a judge on another machine must be an https address.**
   With `JudgeOffMachine yes` an `http://` judge on another machine was
   accepted: the log lines went there in the clear, and whoever was on the
@@ -127,10 +155,13 @@ release does not fix.
   `tokio` and, under the optional `libp2p-transport` feature, on
   `curve25519-dalek`: see SECURITY.md.
 
-For those who use qssh as a library: `QsshServerConfig` has two new public
-fields, `login_grace_time` and `max_startups`. Code that builds it with
-`QsshServerConfig::new` is not affected; code that writes the structure out
-field by field must name them.
+For those who use qssh as a library: `QsshServerConfig` has three new
+public fields, `login_grace_time`, `max_startups` and
+`max_startups_per_source`. Code that builds it with `QsshServerConfig::new`
+is not affected; code that writes the structure out field by field must
+name them. There are three new public functions:
+`qssh::http::client_builder_for`, `qssh::agent::prepare_socket_directory`
+and `qssh::agent::new_socket_directory`.
 
 ## 0.7.1 (2026-12-03)
 

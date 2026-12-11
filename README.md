@@ -40,7 +40,8 @@ with `--features https`; the `qkd` feature reads PEM files and no longer a
 PKCS#12 file; SFTP listings give times in UTC; building needs Rust 1.87 or
 later (1.89 with `https`). It also corrects security defects that 0.7.1
 has too, on servers and on clients; one of the fixes refuses an
-`authorized_keys` file that others may write: see the notice below.
+`authorized_keys` file that others may write, or whose directory they may
+write: see the notice below.
 Details: [CHANGELOG.md](CHANGELOG.md).
 
 ## Security notice: upgrade to 0.8.0
@@ -51,9 +52,10 @@ daemon and its sessions without logging in; on a daemon that serves several
 accounts, a session's terminal was inherited by the processes of other
 accounts; and a daemon running as root could be led, through agent
 forwarding, to give an account a file that is not its own. 0.8.0 (same
-protocol) fixes these and others. Before upgrading a server, make sure no
-`authorized_keys` file can be written by its group or by others: 0.8.0
-refuses such a file. Details:
+protocol) fixes these and others. Before upgrading a server, make sure
+that no `authorized_keys` file, no directory that holds one and no home
+directory can be written by its group or by others: 0.8.0 then refuses the
+file. Details:
 [SECURITY-ADVISORY-0.8.0.md](SECURITY-ADVISORY-0.8.0.md),
 [CHANGELOG.md](CHANGELOG.md). What 0.8.0 does not fix is listed in
 [SECURITY.md](SECURITY.md).
