@@ -47,6 +47,22 @@ impl ProxyConnection {
         Self { config, jump_config }
     }
 
+    /// What a jump host is logged in to with: the destination's settings,
+    /// for that host and its login name, and **without the password**.
+    ///
+    /// `qssh -P` asks for the password of the account on the destination.
+    /// Until 0.8.0 it stayed in the settings used for every jump host, and
+    /// since a password comes first when there is one (src/handshake.rs),
+    /// each jump host was sent the destination's password, in the clear to
+    /// that host, instead of being logged in to with the key.
+    fn hop_config(&self, hop: &JumpHost) -> QsshConfig {
+        let mut hop_config = self.jump_config.clone();
+        hop_config.server = format!("{}:{}", hop.hostname, hop.port);
+        hop_config.username = hop.username.clone();
+        hop_config.password = None;
+        hop_config
+    }
+
     /// Parse ProxyJump string (e.g., "user@host1,host2:port")
     pub fn parse_jump_hosts(jump_spec: &str) -> Result<Vec<JumpHost>> {
         let mut hosts = Vec::new();
@@ -98,11 +114,7 @@ impl ProxyConnection {
             log::info!("ProxyJump: hop {}/{} — connecting to {} as {}",
                 i + 1, jump_hosts.len(), hop_addr, hop.username);
 
-            let mut hop_config = self.jump_config.clone();
-            hop_config.server = hop_addr;
-            hop_config.username = hop.username.clone();
-
-            let mut hop_client = QsshClient::new(hop_config);
+            let mut hop_client = QsshClient::new(self.hop_config(hop));
 
             if let Some(ref prev_transport) = current_transport {
                 // Intermediate hop: open DirectTcpip through previous hop, then PQ handshake
@@ -459,6 +471,25 @@ pub fn parse_proxy_command(value: &str) -> Result<ProxyConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jump_host_is_not_sent_the_destinations_password() {
+        let destination = QsshConfig {
+            server: "inside.example:22222".into(),
+            username: "alice".into(),
+            password: Some("the destination's password".into()),
+            ..QsshConfig::default()
+        };
+        let proxy = ProxyConnection::new(
+            ProxyConfig { proxy_type: ProxyType::Jump, target: "bob@jump.example:2200".into(), options: Vec::new() },
+            destination,
+        );
+        let hops = ProxyConnection::parse_jump_hosts("bob@jump.example:2200").unwrap();
+        let hop = proxy.hop_config(&hops[0]);
+        assert_eq!(hop.server, "jump.example:2200");
+        assert_eq!(hop.username, "bob");
+        assert_eq!(hop.password, None, "the jump host would be sent the destination's password");
+    }
 
     #[test]
     fn test_parse_jump_host_simple() {
