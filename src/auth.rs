@@ -293,35 +293,53 @@ fn read_keys_file(path: &Path, owners: &[u32]) -> Result<String> {
 /// account's that holds a key line, and that file would pass the checks of
 /// `read_keys_file`.
 ///
+/// The same is asked of the directories the file is named through, from
+/// `path`'s own up to `home`. When the name is a link they are not those
+/// the file is in, and they are the ones in which the link can be replaced:
+/// judged only by where the file is, a link in a `.qssh` that anyone may
+/// write, to a file in directories that are in order, would be followed.
+///
 /// A file that is not there is not this function's business: opening it
 /// says so.
 fn check_keys_directories(path: &Path, home: &Path, owners: &[u32]) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let Ok(real) = std::fs::canonicalize(path) else { return Ok(()) };
-    let home = std::fs::canonicalize(home).ok();
-    let mut next = real.parent();
-    while let Some(dir) = next {
+    let real_home = std::fs::canonicalize(home).ok();
+    let check = |dir: &Path| -> Result<()> {
         let metadata = std::fs::metadata(dir)?;
         let why = if !owners.contains(&metadata.uid()) {
-            Some(format!("belongs to uid {}, neither the account nor the administrator", metadata.uid()))
+            format!("belongs to uid {}, neither the account nor the administrator", metadata.uid())
         } else if metadata.mode() & 0o022 != 0 {
-            Some(format!(
+            format!(
                 "may be written by others than its owner (mode {:o}); `chmod go-w` it",
                 metadata.mode() & 0o7777
-            ))
+            )
         } else {
-            None
+            return Ok(());
         };
-        if let Some(why) = why {
-            return Err(QsshError::Config(format!(
-                "{} is not used: the directory {} {}",
-                path.display(),
-                dir.display(),
-                why
-            )));
+        Err(QsshError::Config(format!(
+            "{} is not used: the directory {} {}",
+            path.display(),
+            dir.display(),
+            why
+        )))
+    };
+
+    // Where the file is.
+    let mut next = real.parent();
+    while let Some(dir) = next {
+        check(dir)?;
+        if Some(dir) == real_home.as_deref() {
+            break;
         }
-        if Some(dir) == home.as_deref() {
+        next = dir.parent();
+    }
+    // Where it is named.
+    let mut next = path.parent();
+    while let Some(dir) = next.filter(|dir| !dir.as_os_str().is_empty()) {
+        check(dir)?;
+        if dir == home {
             break;
         }
         next = dir.parent();
@@ -686,6 +704,45 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink(home.join("keys"), &file).unwrap();
         assert_eq!(mgr.load_user_keys("linked").await.unwrap().len(), 1);
+    }
+
+    /// The directories the file is named through count as much as those it
+    /// is in. Whoever may write `.qssh` can make `authorized_keys` a link to
+    /// another file of the account's, one that is in directories in order:
+    /// judged only by where that file is, the directory that let them do it
+    /// would never be looked at.
+    #[tokio::test]
+    async fn a_link_in_a_directory_others_may_write_is_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AuthorizedKeysManager::new(dir.path().to_path_buf());
+        let mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // An account whose key file is a link to a file elsewhere in its home.
+        let account = |user: &str, directory_mode: u32| {
+            let home = dir.path().join(user);
+            let qssh_dir = home.join(".qssh");
+            std::fs::create_dir_all(&qssh_dir).unwrap();
+            mode(&home, 0o755);
+            let elsewhere = home.join("keys-kept-elsewhere");
+            std::fs::write(&elsewhere, "qssh-falcon512 AAAA user@host\n").unwrap();
+            mode(&elsewhere, 0o644);
+            std::os::unix::fs::symlink(&elsewhere, qssh_dir.join("authorized_keys")).unwrap();
+            mode(&qssh_dir, directory_mode);
+        };
+
+        account("linkclosed", 0o700);
+        assert_eq!(mgr.load_user_keys("linkclosed").await.unwrap().len(), 1);
+
+        for (user, bits) in [("linkopen", 0o777), ("linkgroup", 0o775)] {
+            account(user, bits);
+            let why = mgr.load_user_keys(user).await.err().map(|e| e.to_string());
+            assert!(
+                why.is_some_and(|e| e.contains(".qssh") && e.contains("may be written")),
+                "a link in a directory of mode {bits:o} was followed"
+            );
+        }
     }
 
     #[test]
