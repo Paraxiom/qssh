@@ -9,6 +9,11 @@
 | 0.5.0 and earlier | not supported: certificate login trusts any CA, the server is not authenticated, sessions run as the daemon. Upgrade (see [SECURITY-ADVISORY-0.6.0.md](SECURITY-ADVISORY-0.6.0.md)). |
 | 0.4.1 and earlier | also: the default key exchange has no confidentiality |
 
+Since 2026-12-11 every version before 0.8.0 is withdrawn (yanked) from
+crates.io. Cargo does not select a withdrawn version for a new build. A
+project whose lock file already names one can still download it; it should
+move to 0.8.0.
+
 ## Reporting a vulnerability
 
 Write to **sylvain@paraxiom.org** with a description and, if you have one, a
