@@ -102,7 +102,13 @@ mod tests {
             .send()
             .await
             .expect("a TLS handshake and an answer");
-        assert!(answer.status().is_success(), "{}", answer.status());
+        // The site may answer with a redirect, which is not followed (0.8.0):
+        // an answer of either kind shows the handshake and the request.
+        assert!(
+            answer.status().is_success() || answer.status().is_redirection(),
+            "{}",
+            answer.status()
+        );
         // The same server asked for under a name its certificate does not carry.
         // And the refusals must be about the certificate, not a failed connection.
         for bad in ["https://wrong.host.badssl.com/", "https://expired.badssl.com/"] {
