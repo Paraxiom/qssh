@@ -58,6 +58,11 @@ pub struct QsshServerConfig {
     /// once. `max_connections` counts only the connections that have
     /// logged in.
     pub max_startups: usize,
+    /// How many of those may come from one address (one IPv4 address, or
+    /// one /64 of IPv6 addresses), as OpenSSH's `PerSourceMaxStartups`.
+    /// Without it one machine that opens `max_startups` connections and
+    /// says nothing keeps everybody else from logging in.
+    pub max_startups_per_source: usize,
 }
 
 /// Who may reach a listener a client asks of the server, as OpenSSH's
@@ -108,6 +113,7 @@ impl QsshServerConfig {
             gateway_ports: GatewayPorts::No,
             login_grace_time: std::time::Duration::from_secs(120),
             max_startups: 100,
+            max_startups_per_source: 10,
         })
     }
 
@@ -139,7 +145,13 @@ impl QsshServer {
         log::info!("QSSH server listening on {}", self.config.listen_addr);
 
         // One permit per connection that has not logged in yet.
-        let startups = Arc::new(tokio::sync::Semaphore::new(self.config.max_startups));
+        // (A semaphore has a largest size, and panics above it.)
+        let startups = Arc::new(tokio::sync::Semaphore::new(
+            self.config.max_startups.min(tokio::sync::Semaphore::MAX_PERMITS),
+        ));
+        // And how many of them each address has.
+        let per_source: Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
 
         loop {
             // An error here is about one connection, or about what this
@@ -166,14 +178,29 @@ impl QsshServer {
                     continue;
                 }
             }
-            let startup = match startups.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
+            let source = startup_source(addr.ip());
+            let startup = {
+                let mut counts = per_source.lock().unwrap_or_else(|e| e.into_inner());
+                let of_this_source = counts.get(&source).copied().unwrap_or(0);
+                if of_this_source >= self.config.max_startups_per_source {
                     log::warn!(
-                        "{} connections are logging in already, rejecting {}",
-                        self.config.max_startups, addr
+                        "{} connections from {} are logging in already, rejecting {}",
+                        of_this_source, source, addr
                     );
                     continue;
+                }
+                match startups.clone().try_acquire_owned() {
+                    Ok(place) => {
+                        counts.insert(source, of_this_source + 1);
+                        Startup { _place: place, source, per_source: per_source.clone() }
+                    }
+                    Err(_) => {
+                        log::warn!(
+                            "{} connections are logging in already, rejecting {}",
+                            self.config.max_startups, addr
+                        );
+                        continue;
+                    }
                 }
             };
 
@@ -188,6 +215,42 @@ impl QsshServer {
                 }
             });
         }
+    }
+}
+
+/// One of the connections that are logging in: a place among all of them
+/// and one among those of its address, both free again when this is dropped.
+struct Startup {
+    _place: tokio::sync::OwnedSemaphorePermit,
+    source: std::net::IpAddr,
+    per_source: Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>,
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        let mut counts = self.per_source.lock().unwrap_or_else(|e| e.into_inner());
+        match counts.get_mut(&self.source) {
+            Some(n) if *n > 1 => *n -= 1,
+            _ => {
+                counts.remove(&self.source);
+            }
+        }
+    }
+}
+
+/// What the connections of `addr` are counted under while they log in: the
+/// address itself, or for IPv6 its /64, which is what one machine is
+/// usually given and can take any address of.
+fn startup_source(addr: std::net::IpAddr) -> std::net::IpAddr {
+    match addr {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                std::net::IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        v4 => v4,
     }
 }
 
@@ -341,7 +404,7 @@ async fn handle_connection(
     config: QsshServerConfig,
     connections: Arc<Mutex<HashMap<String, ClientConnection>>>,
     remote_addr: &str,
-    startup: tokio::sync::OwnedSemaphorePermit,
+    startup: Startup,
 ) -> Result<()> {
     let audit = &config.audit;
     audit.log("connect", None, Some(remote_addr), None, true).await;
@@ -409,6 +472,16 @@ async fn handle_connection(
     // Store connection
     {
         let mut conns = connections.lock().await;
+        // Asked again here, where the connection is counted: the question
+        // at `accept` was answered before the login, and any number of
+        // connections that were logging in then could all be let in.
+        if conns.len() >= config.max_connections {
+            drop(conns);
+            audit.log("session", Some(&username), Some(remote_addr), Some("refused: connection limit reached"), false).await;
+            return Err(QsshError::Connection(format!(
+                "connection limit reached, {} logged in and is refused", username
+            )));
+        }
         conns.insert(conn_key.clone(), connection);
     }
     // Taken out of the table again however this task ends.
@@ -1756,5 +1829,36 @@ mod tests {
         let config = QsshServerConfig::new("127.0.0.1:22222").expect("Failed to create server config");
         assert_eq!(config.listen_addr, "127.0.0.1:22222");
         assert_eq!(config.max_connections, 100);
+    }
+
+    #[test]
+    fn connections_that_log_in_are_counted_by_address_and_ipv6_by_its_64() {
+        use std::net::IpAddr;
+        let of = |text: &str| startup_source(text.parse::<IpAddr>().unwrap()).to_string();
+        assert_eq!(of("192.0.2.7"), "192.0.2.7");
+        assert_eq!(of("::ffff:192.0.2.7"), "192.0.2.7");
+        assert_eq!(of("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::");
+        assert_eq!(of("2001:db8:1:2::9"), "2001:db8:1:2::");
+        assert_ne!(of("2001:db8:1:3::9"), of("2001:db8:1:2::9"));
+
+        // A place is counted while its `Startup` lives, and no longer.
+        let per_source = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let places = Arc::new(tokio::sync::Semaphore::new(4));
+        let source: IpAddr = "192.0.2.7".parse().unwrap();
+        let take = || {
+            *per_source.lock().unwrap().entry(source).or_insert(0) += 1;
+            Startup {
+                _place: places.clone().try_acquire_owned().unwrap(),
+                source,
+                per_source: per_source.clone(),
+            }
+        };
+        let (first, second) = (take(), take());
+        assert_eq!(per_source.lock().unwrap().get(&source), Some(&2));
+        drop(first);
+        assert_eq!(per_source.lock().unwrap().get(&source), Some(&1));
+        drop(second);
+        assert!(per_source.lock().unwrap().is_empty());
+        assert_eq!(places.available_permits(), 4);
     }
 }
