@@ -349,6 +349,56 @@ fn a_judge_that_is_slow_to_answer_delays_no_rule() {
     assert!(took < Duration::from_secs(15), "the rule waited for the judge: {took:?}");
 }
 
+/// Nor does a request to stop (what `systemctl stop` sends). While the
+/// judge was being asked the signal was taken and nobody looked at it.
+#[test]
+fn a_guard_that_is_asked_to_stop_does_not_wait_for_the_judge() {
+    let bench = Bench::new();
+    // A judge that takes the question and does not answer.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            held.push(stream);
+        }
+    });
+    let server = bench.server(&[CONNECTION, LOGGED_IN]);
+    let settings = bench.settings(&format!(
+        "Judge {address}\nJudgeModel small\nJudgeEverySecs 1\nJudgeTimeoutSecs 30\n"
+    ));
+    let mut guard = Command::new(GUARD)
+        .arg("--config")
+        .arg(&settings)
+        .arg("--")
+        .arg(&server)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The judge is asked after one second and has thirty to answer.
+    std::thread::sleep(Duration::from_secs(4));
+    unsafe { libc::kill(guard.id() as i32, libc::SIGTERM) };
+    let asked = Instant::now();
+    while guard.try_wait().unwrap().is_none() && asked.elapsed() < Duration::from_secs(12) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let took = asked.elapsed();
+    let stopped = guard.try_wait().unwrap().is_some();
+    let _ = guard.kill();
+    let out = guard.wait_with_output().unwrap();
+    // (Whatever happened, the stand-in for the server is not left behind.)
+    let server_pid = std::fs::read_to_string(bench.path("server-pid")).ok().and_then(|t| t.trim().parse::<i32>().ok());
+    let server_alive = server_pid.is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
+    if let (Some(pid), true) = (server_pid, server_alive) {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(stopped, "the guard had not stopped {took:?} after it was asked to: {}", text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("asked to stop"), "{}", text(&out.stderr));
+    assert!(!server_alive, "the guard stopped and left the server running");
+}
+
 #[test]
 fn a_judge_that_cannot_be_reached_warns_or_stops_as_the_settings_say() {
     // A port nothing listens on.

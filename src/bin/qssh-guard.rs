@@ -364,6 +364,18 @@ async fn run(settings: Settings, server: Vec<String>) -> i32 {
                                 return trip(&mut child, &settings, t, &recent).await;
                             }
                         }
+                        // And a request to stop is obeyed now, not when
+                        // the judge has answered.
+                        _ = async {
+                            #[cfg(unix)]
+                            tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
+                            #[cfg(not(unix))]
+                            std::future::pending::<()>().await;
+                        } => {
+                            say("asked to stop: stopping the server");
+                            stop_child(&mut child).await;
+                            return 0;
+                        }
                     }
                 };
                 let wanted = match &asked {
