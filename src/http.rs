@@ -20,7 +20,18 @@ pub fn client_builder() -> reqwest::ClientBuilder {
         // earlier call or by the program qssh is a library of. That one stays.
         let _ = rustls_rustcrypto::provider().install_default();
     }
+    // What is sent goes to the address that was given and nowhere else:
+    // - no redirect is followed. reqwest follows up to ten by default and
+    //   sends the body of a request again to wherever a 307 or 308 points,
+    //   another machine or plain http included. The guard checks where its
+    //   judge is (`JudgeOffMachine`) and that check is about the address in
+    //   its settings: whoever answers there must not be able to move the
+    //   log lines elsewhere;
+    // - no proxy is taken from the environment (`HTTP_PROXY`, `ALL_PROXY`):
+    //   with one, a request "to this machine" goes to the proxy.
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
 }
 
 /// Says whether this build can call `url`, and if it cannot, why.
