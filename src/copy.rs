@@ -277,7 +277,11 @@ async fn remote_stat(client: &QsshClient, remote_word: &str) -> Result<(u32, u64
     let text = String::from_utf8_lossy(&out);
     let mut words = text.split_whitespace();
     let mode = words.next().and_then(|m| u32::from_str_radix(m, 8).ok());
-    let mtime = words.next().and_then(|t| t.parse::<u64>().ok());
+    // A time before 1970 comes as a negative number. It is taken as 1970,
+    // which is also what a file that old is sent with; read as a number
+    // without a sign it was "not understood", and the file could not be
+    // received at all.
+    let mtime = words.next().and_then(|t| t.parse::<i64>().ok()).map(|t| t.max(0) as u64);
     match (mode, mtime) {
         (Some(mode), Some(mtime)) => Ok((mode & 0o7777, mtime)),
         _ => Err(QsshError::Protocol(format!("the server's answer about the file was not understood: {text:?}"))),
@@ -294,6 +298,8 @@ pub async fn download_file(client: &QsshClient, remote: &str, local: &Path, pres
 
 async fn download_word(client: &QsshClient, word: &str, shown: &str, local: &Path, preserve: bool) -> Result<u64> {
     let (mode, mtime) = remote_stat(client, word).await?;
+    // Asked before anything is copied, not when the whole file has come.
+    let when = if preserve { Some(time_from_server(mtime)?) } else { None };
 
     let dest = if local.is_dir() {
         let name = Path::new(shown.trim_end_matches('/'))
@@ -352,8 +358,7 @@ async fn download_word(client: &QsshClient, word: &str, shown: &str, local: &Pat
                 tokio::fs::set_permissions(&part, std::fs::Permissions::from_mode(wanted)).await?;
             }
         }
-        if preserve {
-            let when = time_from_server(mtime)?;
+        if let Some(when) = when {
             let part_for_time = part.clone();
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                 std::fs::File::options().write(true).open(&part_for_time)?.set_modified(when)
