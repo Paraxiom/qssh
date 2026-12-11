@@ -68,9 +68,20 @@ impl AuthorizedKeysManager {
         if !crate::account::is_valid_username(username) {
             return Err(QsshError::Connection(format!("Invalid login name {:?}", username)));
         }
-        let home = match &self.base_path {
-            Some(base) => base.join(username),
-            None => crate::account::Account::lookup(username)?.home,
+        // Whose the file may be: the account's, the administrator's, or
+        // (under `QSSH_AUTH_PATH`) the daemon's own account's.
+        let (home, owners) = match &self.base_path {
+            Some(base) => {
+                let mut owners = vec![0, unsafe { libc::geteuid() }];
+                if let Ok(account) = crate::account::Account::lookup(username) {
+                    owners.push(account.uid);
+                }
+                (base.join(username), owners)
+            }
+            None => {
+                let account = crate::account::Account::lookup(username)?;
+                (account.home, vec![0, account.uid])
+            }
         };
 
         // Try .qssh first, then fall back to .ssh
@@ -86,7 +97,7 @@ impl AuthorizedKeysManager {
         log::info!("Looking for authorized_keys at: {:?}", keys_path);
         
         // Load keys from file
-        let keys = self.load_keys_from_file(&keys_path).await?;
+        let keys = self.load_keys_from_file(&keys_path, &owners).await?;
         
         // Update cache
         {
@@ -97,31 +108,36 @@ impl AuthorizedKeysManager {
         Ok(keys)
     }
     
-    /// Load keys from a file
-    async fn load_keys_from_file(&self, path: &Path) -> Result<Vec<AuthorizedKey>> {
-        let file = fs::File::open(path).await
-            .map_err(QsshError::Io)?;
-        
-        let reader = BufReader::new(file);
-        let mut lines = reader.lines();
+    /// Load keys from a file.
+    ///
+    /// The file is the account's to write, and the daemon (root, in the
+    /// packaged service) reads it for a client that has not logged in yet.
+    /// So it is read only if it is an ordinary file of at most
+    /// [`MAX_AUTHORIZED_KEYS_BYTES`], owned by one of `owners`, that nobody
+    /// but its owner may write (as OpenSSH's `StrictModes` asks). Until
+    /// 0.8.0 none of this was checked: a file that others could write let
+    /// them in as the account, and a link to `/dev/zero` was read until
+    /// the daemon had no memory left.
+    async fn load_keys_from_file(&self, path: &Path, owners: &[u32]) -> Result<Vec<AuthorizedKey>> {
+        let text = read_keys_file(path, owners)?;
         let mut keys = Vec::new();
-        
-        while let Some(line) = lines.next_line().await? {
+
+        for line in text.lines() {
             // Skip empty lines and comments
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            
+
             // Parse the line
             if let Some(key) = self.parse_key_line(line) {
                 keys.push(key);
             }
         }
-        
+
         Ok(keys)
     }
-    
+
     /// Parse a single authorized_keys line. `None`: the line authorizes
     /// nobody, which is also the answer when its restrictions cannot be
     /// read or name one that qsshd does not enforce (src/restrictions.rs).
@@ -219,6 +235,49 @@ impl AuthorizedKeysManager {
         }
         Ok(None)
     }
+}
+
+/// The largest authorized_keys file that is read.
+pub const MAX_AUTHORIZED_KEYS_BYTES: u64 = 1024 * 1024;
+
+/// The text of an authorized_keys file, if it is one that may be trusted
+/// (see `load_keys_from_file`). The checks are made on the file that was
+/// opened, not on its name.
+fn read_keys_file(path: &Path, owners: &[u32]) -> Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let refused = |why: String| QsshError::Config(format!("{} is not used: {}", path.display(), why));
+    // Without waiting: opening a pipe that nobody writes to would never return.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(refused("it is not an ordinary file".into()));
+    }
+    if !owners.contains(&metadata.uid()) {
+        return Err(refused(format!(
+            "it belongs to uid {}, neither the account nor the administrator",
+            metadata.uid()
+        )));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(refused(format!(
+            "others than its owner may write it (mode {:o}); `chmod go-w` it",
+            metadata.mode() & 0o777
+        )));
+    }
+    if metadata.len() > MAX_AUTHORIZED_KEYS_BYTES {
+        return Err(refused(format!("it is larger than {} bytes", MAX_AUTHORIZED_KEYS_BYTES)));
+    }
+    let mut text = String::new();
+    file.take(MAX_AUTHORIZED_KEYS_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_AUTHORIZED_KEYS_BYTES {
+        return Err(refused(format!("it is larger than {} bytes", MAX_AUTHORIZED_KEYS_BYTES)));
+    }
+    Ok(text)
 }
 
 /// Create default authorized_keys manager for system
@@ -473,6 +532,53 @@ mod tests {
         assert!(mgr.load_user_keys("../victim").await.is_err());
         assert!(mgr.load_user_keys("..").await.is_err());
         assert!(mgr.load_user_keys("a/b").await.is_err());
+    }
+
+    /// The daemon reads this file, as root in the packaged service, for a
+    /// client that has not logged in. Until 0.8.0 it read whatever was
+    /// there.
+    #[tokio::test]
+    async fn a_key_file_that_cannot_be_trusted_is_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AuthorizedKeysManager::new(dir.path().to_path_buf());
+        let file_of = |user: &str| {
+            let qssh_dir = dir.path().join(user).join(".qssh");
+            std::fs::create_dir_all(&qssh_dir).unwrap();
+            qssh_dir.join("authorized_keys")
+        };
+        let line = "qssh-falcon512 AAAA user@host\n";
+        let mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+
+        // The ordinary case is read.
+        let good = file_of("good");
+        std::fs::write(&good, line).unwrap();
+        mode(&good, 0o644);
+        assert_eq!(mgr.load_user_keys("good").await.unwrap().len(), 1);
+
+        // A file anyone, or its group, may write: whoever can write it logs in.
+        for (user, bits) in [("anyone", 0o666), ("group", 0o664)] {
+            let path = file_of(user);
+            std::fs::write(&path, line).unwrap();
+            mode(&path, bits);
+            let refusal = mgr.load_user_keys(user).await.err().map(|e| e.to_string());
+            assert!(refusal.is_some_and(|e| e.contains("may write")), "mode {bits:o} was read");
+        }
+
+        // Not an ordinary file. (A link to /dev/zero was read without end;
+        // /dev/null stands for it here.)
+        std::os::unix::fs::symlink("/dev/null", file_of("device")).unwrap();
+        let refusal = mgr.load_user_keys("device").await.err().map(|e| e.to_string());
+        assert!(refusal.is_some_and(|e| e.contains("ordinary file")), "a device was read");
+
+        // Far larger than any list of keys.
+        let huge = file_of("huge");
+        std::fs::write(&huge, vec![b'#'; MAX_AUTHORIZED_KEYS_BYTES as usize + 1]).unwrap();
+        mode(&huge, 0o644);
+        let refusal = mgr.load_user_keys("huge").await.err().map(|e| e.to_string());
+        assert!(refusal.is_some_and(|e| e.contains("larger")), "a file over the limit was read");
     }
 
     #[test]
