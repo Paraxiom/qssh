@@ -40,7 +40,7 @@ Specialized binaries for QuantumHarmony operators.
 | `qssh-node` (auto-tunnel to QH nodes) | DONE | `950a958` |
 | `qssh-agent` + `qssh-add` | DONE | Agent socket impl |
 | `qscp` (SFTP-based file copy) | DONE | `bc8ecde` |
-| `qsshpass` (test-only password helper) | DONE | Security warnings included |
+| `qsshpass` (test-only password helper) | REMOVED in 0.8.0 | It did not log in with a password, and wrote it to the session's input |
 
 ## M0.2 — Port Forwarding (COMPLETE)
 
@@ -187,7 +187,7 @@ Production hardening and compliance features.
 ```
 src/
   bin/              9 binaries (qssh, qsshd, qscp, qssh-keygen, qssh-passwd,
-                    qssh-agent, qssh-add, qssh-sign, qssh-node) + qsshpass
+                    qssh-agent, qssh-add, qssh-sign, qssh-node)
   agent/            SSH agent socket
   audit.rs          Hash-chained JSONL audit logging
   auth.rs           Public key + password auth (Argon2id)
