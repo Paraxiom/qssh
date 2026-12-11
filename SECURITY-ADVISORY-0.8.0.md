@@ -59,12 +59,15 @@ seconds, and often 1024 for a daemon started from a shell.
 
 *Fix:* a connection has `--login-grace-time` seconds to log in (120 by
 default); at most `--max-startups` connections may be logging in at the
-same time (100 by default) and one more is closed at once; an error when
-accepting a connection is logged and no longer ends the daemon.
+same time (100 by default), at most `--max-startups-per-source` of them
+from one address (10 by default; one /64 of IPv6 addresses counts as one
+address), and one more is closed at once; `--max-connections` is asked
+again when a login ends; an error when accepting a connection is logged and
+no longer ends the daemon.
 
-*Not fixed:* one address can hold all the places of `--max-startups` and so
-keep new logins out for as long as it holds them. Sessions already open are
-not affected.
+*Not fixed:* connections from ten addresses or more can still hold all the
+places of `--max-startups` and so keep new logins out for as long as they
+hold them. Sessions already open are not affected.
 
 ### 2. A session's terminal was inherited by the processes of other sessions (high)
 
@@ -87,7 +90,11 @@ session open at the moment a shell or command of the first account starts.
 A daemon that serves one account only is not concerned.
 
 *Fix:* the descriptors are closed in every process the daemon starts. The
-session's own shell still receives its terminal.
+session's own shell still receives its terminal. On Linux the terminal is
+opened that way in one step.
+
+*Not fixed:* on systems other than Linux it takes two steps, and a process
+that another session starts between the two still inherits the terminal.
 
 ### 3. Agent forwarding: a root daemon could be led to give an account a file that is not its own (high)
 
@@ -128,12 +135,14 @@ read it whatever it was, and did so before the client was authenticated.
 
 *Fix:* the file is opened without blocking and checked once open. It must
 be an ordinary file of at most 1 MiB, owned by the account or by root, that
-nobody but its owner may write. What a refused line holds is no longer
-written to the log.
+nobody but its owner may write. The same is asked of the directories it is
+in, from its own up to the account's home, and of those it is named through
+when the name is a link: whoever can write one of them can put another file
+under the name. What a refused line holds is no longer written to the log.
 
 *Not fixed:* a link to another ordinary file that the account or root owns
-is still followed, and the permissions of the home directory are not
-checked.
+is still followed, when the directories on both sides pass the check. The
+directories are checked by name, before the file is opened.
 
 ### 5. `qssh -P -J` sent the destination's password to every jump host (medium)
 
@@ -164,10 +173,13 @@ own cannot be used with `-J`.
   forwarded agent too) could lock it with a passphrase of their own and
   then unlock it.
 
-*Fix:* a missing directory is made for its owner alone; a directory that
-belongs to someone else, or that others may write, is refused. Without
-`QSSH_AUTH_SOCK`, `qssh-add` says that the variable is not set. A locked
-agent refuses a lock request.
+*Fix:* the agent's own directory is now `/tmp/qssh-agent-<random>`, which
+the agent makes for its owner alone. A directory that is given and is
+missing is made the same way. One that belongs to someone else, that others
+may write (unless it is sticky, as `/tmp` is), or that is named through a
+link another account made, is refused, and the agent says so before it
+prints anything for the shell. Without `QSSH_AUTH_SOCK`, `qssh-add` says
+that the variable is not set. A locked agent refuses a lock request.
 
 ### 7. Lower severity
 
@@ -193,17 +205,19 @@ agent refuses a lock request.
   *Affected: 0.7.1 and earlier.*
 - **Web requests** (the judge of `qssh-guard`, the random number client
   and the key manager client) followed redirects, sending a request's
-  content again to the address named, and used a proxy named in the
-  environment. 0.8.0 follows no redirect and reads no proxy from the
-  environment.
+  content again to the address named, and sent a request meant for this
+  machine to a proxy when the environment named one. 0.8.0 follows no
+  redirect, and a request to this machine uses no proxy. A request to
+  another machine still uses the proxy the environment names.
 - **`qssh-guard`** read nothing from the server while it waited for its
   judge's answer, so a slow judge delayed the fixed rules by up to the
   judge's time limit (30 seconds by default). With `JudgeOffMachine yes` it
   also accepted a judge on another machine over plain `http://`: the log
   lines went there in the clear, and whoever was on the way could answer in
-  the judge's place. 0.8.0 applies the rules while the question is out, and
-  refuses such a judge unless its address is https. *Affected: 0.7.0 and
-  0.7.1 (the guard is new in 0.7.0).*
+  the judge's place. A request to stop the guard also waited for the
+  judge's answer. 0.8.0 applies the rules and obeys a request to stop while
+  the question is out, and refuses such a judge unless its address is
+  https. *Affected: 0.7.0 and 0.7.1 (the guard is new in 0.7.0).*
 - **`qsshpass`** did not log in with a password: nothing reads the variable
   it set. It wrote the password to the standard input of `qssh`, which is
   what a session sends to the remote shell. It is removed. *Affected: 0.7.1
@@ -241,32 +255,39 @@ agent refuses a lock request.
    so the two need not be upgraded at the same moment.
 2. **Before upgrading a server, look at every account's `authorized_keys`**
    (`~/.qssh/authorized_keys`, or `~/.ssh/authorized_keys` when the first
-   does not exist). 0.8.0 refuses a file that its group or others may
-   write, as OpenSSH does, and the account's key logins stop until that is
-   corrected: `chmod go-w` on the file. The daemon's log says why a file
-   was refused.
-3. We know of no setting in 0.7.1 that closes issues 1 to 3. Until a
+   does not exist), **the directory it is in, and the account's home.**
+   0.8.0 refuses a file that its group or others may write, and a file
+   whose directory or whose home they may write, as OpenSSH does. The
+   account's key logins stop until that is corrected:
+   `chmod go-w ~ ~/.qssh ~/.qssh/authorized_keys`. Under a file mask of
+   002, `mkdir` and an editor give modes that are refused. The daemon's
+   log says what was refused, and why.
+3. Where many clients reach a server from one address at the same moment
+   (behind one gateway, or started together by a script), give qsshd a
+   higher `--max-startups-per-source`: while ten connections from one
+   address are logging in, 0.8.0 closes one more from that address.
+4. We know of no setting in 0.7.1 that closes issues 1 to 3. Until a
    server is upgraded, limit who can reach its port: issue 1 needs no
    login. Issues 2 and 3 need an account on the server.
-4. If you used `qssh -P` with `-J`: the destination's password was sent to
+5. If you used `qssh -P` with `-J`: the destination's password was sent to
    each jump host named. Change it, unless you trust those hosts as you
    trust the destination.
-5. If you used `qsshpass`: the password it was given was written to the
+6. If you used `qsshpass`: the password it was given was written to the
    session's input. Look for it in the shell history of the remote
    account, and change it.
-6. On a machine that has other users you do not trust: consider replacing
+7. On a machine that has other users you do not trust: consider replacing
    keys that were made there with `qssh-keygen` or loaded there into an
    agent whose socket was under `/tmp`, and look at the permissions of
    private files that were copied with `qscp` without `-p`.
-7. The audit log: 0.8.0 does not change the permissions of a file that
+8. The audit log: 0.8.0 does not change the permissions of a file that
    exists. `chmod 600` it.
-8. `qssh-guard` with a judge on another machine: 0.8.0 does not start with
+9. `qssh-guard` with a judge on another machine: 0.8.0 does not start with
    an `http://` address there. Give an https address, which needs a build
    made with `--features https`; SECURITY.md says what that feature's TLS
    library is.
-9. Library users: `QsshServerConfig` has two new public fields,
-   `login_grace_time` and `max_startups`. Code that builds it with
-   `QsshServerConfig::new` is not affected.
+10. Library users: `QsshServerConfig` has three new public fields,
+    `login_grace_time`, `max_startups` and `max_startups_per_source`. Code
+    that builds it with `QsshServerConfig::new` is not affected.
 
 Whether 0.7.1 and earlier are withdrawn from crates.io is decided
 separately and will be announced in SECURITY.md.
@@ -275,18 +296,23 @@ separately and will be announced in SECURITY.md.
 
 - New regression tests in 0.8.0. Each of these fails on the code before
   its fix and passes after it: `tests/startup_limits.rs` (the real qsshd,
-  given more silent connections than it has descriptors);
+  given more silent connections than it has descriptors, and more from one
+  address than that address may have);
   `tests/terminal_descriptors.rs` (Linux only: the descriptors a process
   started beside a session inherits);
   `a_key_file_that_cannot_be_trusted_is_not_read`;
+  `a_key_file_in_a_directory_others_may_write_is_not_read`;
+  `a_link_in_a_directory_others_may_write_is_not_followed`;
   `a_jump_host_is_not_sent_the_destinations_password`; the three new tests
-  of `src/agent/tests.rs`;
+  of `src/agent/tests.rs`; `tests/agent_program.rs` (what the agent prints
+  for the shell);
   `a_private_key_is_not_written_into_a_file_others_can_read`;
   `a_file_with_any_time_can_be_listed`;
   `a_time_no_clock_holds_is_refused_and_does_not_panic`;
   `a_read_is_not_given_the_memory_its_length_asks_for`;
   `tests/web_requests.rs`;
   `a_judge_that_is_slow_to_answer_delays_no_rule`;
+  `a_guard_that_is_asked_to_stop_does_not_wait_for_the_judge`;
   `a_judge_off_this_machine_is_refused_unless_the_operator_says_so`;
   `a_new_audit_log_is_its_owners_alone`; and the permissions checked in
   `tests/file_copy.rs`.
@@ -298,7 +324,10 @@ separately and will be announced in SECURITY.md.
 - **Not shown by a run:** the effect of issue 2 across two accounts (the
   inheritance is shown by the test, the rest follows from what holding a
   terminal allows); the race of issue 3; for issue 5, the password on the
-  wire (the test is on the settings a jump host is given).
+  wire (the test is on the settings a jump host is given); that
+  `--max-connections` could be passed by connections logging in at the
+  same moment, and the instant in which a terminal could still be
+  inherited on Linux (both corrected from reading, without a test).
 - Two tests need root and are not part of an ordinary run:
   `as_root_giving_a_link_does_not_give_what_it_points_to` (issue 3) and
   the existing test of the change of identity. Both were run as root on

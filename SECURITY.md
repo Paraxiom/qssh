@@ -51,14 +51,21 @@ against the code of 0.8.0, unless it says otherwise.
 
 **Server**
 
-- One address can hold all the places of `--max-startups` (100 by default)
-  and so keep new logins out for as long as it holds them: there is no
-  limit per address. Sessions already open are not affected.
+- Connections that do not log in can still hold all the places of
+  `--max-startups` (100 by default) and so keep new logins out for as long
+  as they hold them. Under the default limit per address
+  (`--max-startups-per-source`, 10) it takes ten addresses. Sessions
+  already open are not affected. Clients that share one address share its
+  places.
+- On systems other than Linux, a session's terminal is opened and then
+  closed to other processes in two steps: a process that another session
+  starts between the two inherits it.
 - A password attempt runs Argon2 inside the daemon's own task threads,
   before login. Password login is on unless `--no-password-auth` is given.
 - `authorized_keys`: a link to another ordinary file that the account or
-  root owns is followed, and the permissions of the home directory are not
-  checked.
+  root owns is followed, when the directories on both sides pass the
+  check. The directories are checked by name, before the file is opened,
+  and for a file inside the home no higher than the home.
 - `qsshd --authorized-keys` is read and decides no login (the daemon says
   so at start), and `qsshd` does not read `/etc/qssh/qsshd.config`: its
   settings come from the command line.
@@ -96,6 +103,8 @@ against the code of 0.8.0, unless it says otherwise.
 - A key added through the socket is not counted against the limit of 100
   keys.
 - `qssh-agent -k` removes the socket and leaves the agent running.
+- The agent checks the directory of its socket, and not the directories
+  above it.
 
 **`qssh-guard`**
 
@@ -104,7 +113,6 @@ against the code of 0.8.0, unless it says otherwise.
   judge cannot be reached, the lines of that question count as seen: they
   are judged later only if a new line arrives while they are still among
   the last 60. The fixed rules read every line and are not concerned.
-- A request to stop the guard waits for the judge's answer.
 
 **Library and code that no program uses**
 
