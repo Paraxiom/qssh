@@ -86,7 +86,11 @@ impl FileHandle {
         match self {
             FileHandle::File { file, .. } => {
                 file.seek(SeekFrom::Start(offset)).await?;
-                let mut buffer = vec![0u8; length];
+                // The length is the client's. Until 0.8.0 that much memory
+                // was asked for as it came, up to 4 GiB for one request; a
+                // refusal of the system to give it ends the whole process.
+                // A read may always return less than was asked.
+                let mut buffer = vec![0u8; length.min(MAX_READ)];
                 let bytes_read = file.read(&mut buffer).await?;
                 buffer.truncate(bytes_read);
                 Ok(buffer)
@@ -177,11 +181,16 @@ fn format_longname(filename: &str, metadata: &std::fs::Metadata) -> String {
 
     // Format modification time, in UTC. (The machine's own time zone would need
     // chrono's "clock" feature, whose dependencies include code that is not Rust.)
+    //
+    // A file's time is what its owner set it to: before 1970 it is negative,
+    // and it can be further away than any calendar goes. Until 0.8.0 both
+    // ended the session with a panic (a negative time became a huge one),
+    // for whoever listed a directory holding such a file.
     let mtime = metadata.mtime();
-    let datetime = chrono::DateTime::<chrono::Utc>::from(
-        std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime as u64)
-    );
-    let time_str = datetime.format("%b %e %H:%M").to_string();
+    let time_str = match chrono::DateTime::<chrono::Utc>::from_timestamp(mtime, 0) {
+        Some(datetime) => datetime.format("%b %e %H:%M").to_string(),
+        None => "---  - --:--".to_string(),
+    };
 
     format!(
         "{}{} {:3} {:8} {:8} {:8} {} {}",
@@ -194,4 +203,43 @@ fn format_longname(filename: &str, metadata: &std::fs::Metadata) -> String {
         time_str,
         filename
     )
+}
+/// The most bytes one read request is answered with. (A whole answer must
+/// also fit a transport message of 1 MiB.)
+pub const MAX_READ: usize = 256 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_read_is_not_given_the_memory_its_length_asks_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ten");
+        std::fs::write(&path, "0123456789").unwrap();
+        let flags = OpenFlags { read: true, write: false, append: false, create: false, truncate: false, exclusive: false };
+        let mut handle = FileHandle::open(path, flags).await.unwrap();
+        // More than any machine has. (A client can ask for 4 GiB at a time.)
+        let data = handle.read(0, usize::MAX / 4).await.unwrap();
+        assert_eq!(data, b"0123456789");
+    }
+
+    /// Until 0.8.0 listing a directory that holds a file dated before 1970
+    /// (`touch -d 1960-01-01 file`) or absurdly far ahead panicked.
+    #[tokio::test]
+    async fn a_file_with_any_time_can_be_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let before_1970 = std::time::UNIX_EPOCH - std::time::Duration::from_secs(10 * 365 * 86400);
+        let old = dir.path().join("old");
+        std::fs::write(&old, "x").unwrap();
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(before_1970).unwrap();
+
+        let listed = FileHandle::opendir(dir.path().to_path_buf()).await;
+        assert!(listed.is_ok());
+
+        // Times no calendar holds, as the file system could report them.
+        let metadata = std::fs::metadata(&old).unwrap();
+        assert!(format_longname("old", &metadata).contains("old"));
+        assert!(chrono::DateTime::<chrono::Utc>::from_timestamp(i64::MAX, 0).is_none());
+    }
 }

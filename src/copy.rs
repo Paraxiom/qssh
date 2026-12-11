@@ -313,7 +313,7 @@ async fn download_word(client: &QsshClient, word: &str, shown: &str, local: &Pat
             }
         }
         if preserve {
-            let when = UNIX_EPOCH + Duration::from_secs(mtime);
+            let when = time_from_server(mtime)?;
             let part_for_time = part.clone();
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                 std::fs::File::options().write(true).open(&part_for_time)?.set_modified(when)
@@ -506,9 +506,25 @@ pub fn epoch_seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// The time a server gave for a file, as seconds since 1970. The number
+/// is the server's: one that no clock can hold is refused. (Until 0.8.0 it
+/// was added to 1970 as it came, and `qscp -p` ended with a panic, leaving
+/// its unfinished file behind.)
+fn time_from_server(seconds: u64) -> Result<std::time::SystemTime> {
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(seconds))
+        .ok_or_else(|| QsshError::Protocol(format!("the server gave a time no clock holds ({seconds})")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_no_clock_holds_is_refused_and_does_not_panic() {
+        assert_eq!(time_from_server(86_400).unwrap(), UNIX_EPOCH + Duration::from_secs(86_400));
+        assert!(time_from_server(u64::MAX).is_err());
+    }
 
     #[test]
     fn a_name_is_one_shell_word_whatever_it_holds() {

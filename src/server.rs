@@ -202,6 +202,38 @@ fn connection_key(username: &str) -> String {
     format!("{}#{}", username, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// One entry of a table of connections, taken out when this is dropped:
+/// at the end of the connection's task, and also when that task ends with
+/// a panic. Until 0.8.0 a panic while a connection was being served left
+/// its entry (and with it the connection itself) in the table for good,
+/// and `max_connections` such entries refused every new connection.
+struct Registered<T: Send + 'static> {
+    connections: Arc<Mutex<HashMap<String, T>>>,
+    key: String,
+}
+
+impl<T: Send + 'static> Drop for Registered<T> {
+    fn drop(&mut self) {
+        let key = std::mem::take(&mut self.key);
+        let removed_now = match self.connections.try_lock() {
+            Ok(mut connections) => {
+                connections.remove(&key);
+                true
+            }
+            Err(_) => false,
+        };
+        if !removed_now {
+            // Somebody holds the table this instant: as soon as they let go.
+            let connections = self.connections.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    connections.lock().await.remove(&key);
+                });
+            }
+        }
+    }
+}
+
 /// Client connection state
 struct ClientConnection {
     _username: String,
@@ -379,6 +411,8 @@ async fn handle_connection(
         let mut conns = connections.lock().await;
         conns.insert(conn_key.clone(), connection);
     }
+    // Taken out of the table again however this task ends.
+    let _registered = Registered { connections: connections.clone(), key: conn_key.clone() };
 
     // Remote forward state for this connection
     let remote_forward_state = Arc::new(Mutex::new(RemoteForwardState::new(config.gateway_ports)));
@@ -1638,6 +1672,28 @@ mod tests {
         assert_eq!(table.len(), 2);
         table.remove(&a);
         assert_eq!(table.get(&b), Some(&2));
+    }
+
+    #[tokio::test]
+    async fn a_connection_whose_task_panics_leaves_the_table() {
+        let table: Arc<Mutex<HashMap<String, u8>>> = Arc::new(Mutex::new(HashMap::new()));
+        let key = connection_key("alice");
+        table.lock().await.insert(key.clone(), 1);
+        let (in_task, key_in_task) = (table.clone(), key.clone());
+        let served = tokio::spawn(async move {
+            let _registered = Registered { connections: in_task, key: key_in_task };
+            panic!("something went wrong while this connection was served");
+        });
+        assert!(served.await.unwrap_err().is_panic());
+        assert!(table.lock().await.is_empty(), "the entry stayed, and counts against max_connections");
+
+        // And when the table is held at that moment: as soon as it is free.
+        table.lock().await.insert(key.clone(), 1);
+        let held = table.lock().await;
+        drop(Registered { connections: table.clone(), key });
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(table.lock().await.is_empty());
     }
 
     #[test]
