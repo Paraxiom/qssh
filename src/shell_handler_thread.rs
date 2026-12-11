@@ -67,9 +67,20 @@ impl ShellSessionThread {
         let slave_fd = pty.slave_fd();
         
         // Duplicate slave FD for each stdio stream
-        let slave_stdin = unsafe { libc::dup(slave_fd) };
-        let slave_stdout = unsafe { libc::dup(slave_fd) };
-        let slave_stderr = unsafe { libc::dup(slave_fd) };
+        // (Closed in every other process this daemon starts; the shell gets
+        // them as its standard streams.)
+        let slave_stdin = crate::pty_thread::dup_cloexec(slave_fd);
+        let slave_stdout = crate::pty_thread::dup_cloexec(slave_fd);
+        let slave_stderr = crate::pty_thread::dup_cloexec(slave_fd);
+        if slave_stdin < 0 || slave_stdout < 0 || slave_stderr < 0 {
+            let error = std::io::Error::last_os_error();
+            for fd in [slave_stdin, slave_stdout, slave_stderr] {
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+            }
+            return Err(QsshError::Io(error));
+        }
         
         let shell = account.shell.clone();
 

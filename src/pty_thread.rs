@@ -10,6 +10,18 @@ pub struct PtyThread {
     slave_fd: RawFd,
 }
 
+/// A copy of a descriptor that is closed in every process started from this
+/// one (`FD_CLOEXEC`), or -1.
+///
+/// Until 0.8.0 the descriptors of a terminal were plain `openpty` and `dup`
+/// descriptors, which every later child process inherits: the command or the
+/// shell of *another* session, another account's on a daemon that runs as
+/// root, was started holding the controlling side of this session's
+/// terminal, and could read what its user saw and type into its shell.
+pub fn dup_cloexec(fd: RawFd) -> RawFd {
+    unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) }
+}
+
 impl PtyThread {
     pub fn new() -> Result<Self> {
         let mut master_fd: libc::c_int = 0;
@@ -32,8 +44,23 @@ impl PtyThread {
                 return Err(QsshError::Io(std::io::Error::last_os_error()));
             }
         }
-        
-        Ok(Self { master_fd, slave_fd })
+
+        // From here on a drop closes both.
+        let pty = Self { master_fd, slave_fd };
+        // Neither side may be inherited by a process this daemon starts
+        // (see `dup_cloexec`); the session's own shell gets the shell side
+        // as its standard streams, which is all it needs.
+        for fd in [master_fd, slave_fd] {
+            let set = unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                flags != -1 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) != -1
+            };
+            if !set {
+                return Err(QsshError::Io(std::io::Error::last_os_error()));
+            }
+        }
+
+        Ok(pty)
     }
     
     pub fn slave_fd(&self) -> RawFd {
@@ -84,7 +111,7 @@ impl PtyThread {
         self.slave_fd = -1;
         
         // Thread to write to PTY
-        let master_fd_write = unsafe { libc::dup(master_fd) };
+        let master_fd_write = dup_cloexec(master_fd);
         std::thread::spawn(move || {
             log::debug!("PTY write thread started");
             let mut master = unsafe { std::fs::File::from_raw_fd(master_fd_write) };
@@ -108,7 +135,7 @@ impl PtyThread {
         });
         
         // Thread to read from PTY
-        let master_fd_read = unsafe { libc::dup(master_fd) };
+        let master_fd_read = dup_cloexec(master_fd);
         std::thread::spawn(move || {
             log::debug!("PTY read thread started");
             let mut master = unsafe { std::fs::File::from_raw_fd(master_fd_read) };
