@@ -66,6 +66,11 @@ struct Args {
     #[clap(long, default_value = "100")]
     max_startups: usize,
 
+    /// Maximum connections from one address (for IPv6: one /64) that are
+    /// logging in at the same time
+    #[clap(long, default_value = "10")]
+    max_startups_per_source: usize,
+
     /// Refuse every login with a password. (Without this option an account
     /// may log in with a password only if `qssh-passwd` gave it one; the
     /// system's passwords are never read.)
@@ -218,10 +223,11 @@ async fn async_main(args: Args) {
     };
 
     config.max_connections = args.max_connections;
-    if args.login_grace_time == 0 || args.max_startups == 0 {
-        eprintln!("--login-grace-time and --max-startups must be at least 1");
+    if args.login_grace_time == 0 || args.max_startups == 0 || args.max_startups_per_source == 0 {
+        eprintln!("--login-grace-time, --max-startups and --max-startups-per-source must be at least 1");
         process::exit(1);
     }
+    config.max_startups_per_source = args.max_startups_per_source;
     config.login_grace_time = std::time::Duration::from_secs(args.login_grace_time);
     config.max_startups = args.max_startups;
 
