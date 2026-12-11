@@ -1,11 +1,20 @@
 # Changelog
-## Unreleased
-
-### No C in what qssh is built from (2026-12-06)
+## 0.8.0 (2026-12-10): no C in what qssh is built from, and security fixes
 
 Up to 0.7.1 three things brought C into the binaries: the `zstd` and `lz4`
 crates, which compile the C libraries, and `reqwest` with `native-tls`,
 which links OpenSSL on Linux. All three are gone. Same protocol (0.5).
+
+This release also corrects security defects that 0.7.1 has too: see
+"Security fixes" below. Servers and clients should both be upgraded, and
+one of the fixes can lock an account out of a server (the `authorized_keys`
+line): read it before upgrading a server.
+
+The number is 0.8.0 and not 0.7.2 because four things change for those who
+used them: an https address needs a build made with `--features https`, the
+`qkd` feature no longer reads a PKCS#12 file, SFTP listings give times in
+UTC, and building needs Rust 1.87 or later (1.89 with the `https`
+feature).
 
 - **Compression is in Rust.** `lz4_flex` and `ruzstd` replace `lz4` and
   `zstd`. The formats are unchanged: the tests read what the C libraries
@@ -14,9 +23,10 @@ which links OpenSSL on Linux. All three are gone. Same protocol (0.5).
   produce more than 64 MiB. (No connection uses compression today: nothing
   calls `set_compression`.)
 - **The default build has no TLS library.** qssh's own protocol never used
-  one. Its few web requests (a random number endpoint, the guard's judge)
-  are plain http by default, and an https address is refused with a message
-  that says to build with `--features https`. The guard refuses an https
+  one. The web requests in its code (the guard's judge, and a client for a
+  random number endpoint that no program calls) are plain http by default,
+  and an https address is refused with a message that says to build with
+  `--features https`. The guard refuses an https
   judge at start, and does not fall back to sending log lines in the clear.
 - **New `https` feature**, which `qkd` turns on: TLS in Rust, rustls with
   the `rustls-rustcrypto` provider. That provider is a pre-release and its
@@ -29,10 +39,87 @@ which links OpenSSL on Linux. All three are gone. Same protocol (0.5).
 - **SFTP listings give the modification time in UTC**, no longer in the
   server's time zone: local time needed `chrono`'s clock feature, whose
   dependencies include code that is not Rust.
-- `scripts/check-zero-c.sh` fails if any crate in the graph compiles or
-  binds C, for the default, no default and all feature sets, and CI runs it.
-- Needs Rust 1.87 or later (`ruzstd`). The Docker image builds on 1.87 and
-  no longer installs `libssl`.
+- `scripts/check-zero-c.sh` fails if a crate known to compile C or to wrap
+  a C library is in the graph, for the default, no default and all feature
+  sets, and CI runs it. It goes by name.
+- Needs Rust 1.87 or later (`ruzstd`), and 1.89 with the `https` feature
+  (`aes` 0.9.4, which the TLS provider brings).
+- **Docker.** 0.7.1's image did not build: its Rust 1.85 was too old for
+  the lock file. The Dockerfile now builds on Rust 1.89, without OpenSSL's
+  development files, and its programs do not link `libssl`. Two more
+  defects are corrected: cargo kept the placeholder programs of the caching
+  step instead of compiling the real ones, and the default feature set
+  named `hybrid-kex`, which does not compile (in 0.7.1 either). The default
+  is now `sftp`.
+- The lock file names `pin-project-lite` 0.2.19 and `ecdsa` 0.17.1. The
+  versions it named before (0.2.17, and 0.17.0 under the `https` feature)
+  were withdrawn from crates.io on 2 and 9 December 2026.
+
+### Security fixes
+
+Found by a review of the code before this release. Every one of these
+defects is in 0.7.1 too.
+
+- **`qsshd`: connections that never log in could end the daemon.** A
+  connection that sent nothing was kept for ever, such connections were not
+  counted by `--max-connections`, and when they had used up the daemon's
+  file descriptors the daemon exited, with every session open on it. A
+  connection now has `--login-grace-time` seconds to log in (120 by
+  default), at most `--max-startups` connections may be logging in at the
+  same time (100 by default), and an error of `accept` no longer ends the
+  daemon. One address can still hold all the places of `--max-startups`.
+- **`qsshd`: a session's terminal was inherited by other processes.** The
+  descriptors of a session's terminal were inherited by every process the
+  daemon started while the session lasted, another session's included.
+  They are now closed in every process the daemon starts.
+- **`qsshd`, agent forwarding:** the forwarded agent's socket was given to
+  the account after its directory, by a call that follows links. The socket
+  is now given first, and a link is never followed.
+- **`authorized_keys` is checked before it is read.** It must be an
+  ordinary file of at most 1 MiB, owned by the account or by root, that
+  nobody but its owner may write. **This changes behaviour and can lock an
+  account out:** a file with mode 0664 or 0666 is now refused, as OpenSSH
+  refuses it. Run `chmod go-w` on each `authorized_keys` before upgrading a
+  server. What a refused line holds is no longer written to the log.
+- **`qssh -J` with `-P`** sent the destination's password to every jump
+  host. Jump hosts are now logged in to with the key only.
+- **`qssh-agent`** refuses to put its socket in a directory that others
+  control, and a locked agent can no longer be locked again with another
+  passphrase. Without `QSSH_AUTH_SOCK`, `qssh-add` no longer tries a path
+  in `/tmp`: it says that the variable is not set.
+- **`qssh-keygen`** creates the private key file for its owner alone from
+  the moment it exists, and replaces a file that is there instead of
+  writing into it.
+- **`qscp`: a copy has the file's permissions less the file mask**, as
+  `scp` gives. Before, without `-p`, a file that was its owner's alone
+  arrived readable by everyone. A copy that is arriving is private, under a
+  name that is not reused. **This changes behaviour:** copies of read-only
+  files are read-only.
+- **SFTP and `qscp -p`** no longer end with a panic on a file dated before
+  1970 or on a time no clock holds. An SFTP read is answered with at most
+  256 KiB, whatever length the client asks for. A connection whose task
+  panics no longer keeps its place in the server's table.
+- **Web requests** (the guard's judge, the random number client, the key
+  manager client) follow no redirect and read no proxy from the
+  environment.
+- **`qssh-guard`:** the fixed rules no longer wait for the judge's answer.
+- **`qssh-guard`: a judge on another machine must be an https address.**
+  With `JudgeOffMachine yes` an `http://` judge on another machine was
+  accepted: the log lines went there in the clear, and whoever was on the
+  way could answer in the judge's place. It is now refused at start.
+  **This changes behaviour:** such a judge needs a build made with
+  `--features https`. A judge on the machine itself is not concerned.
+- **`qsshpass` is removed.** It did not log in with a password: nothing
+  reads the `QSSH_PASSWORD` variable it set, and `qssh -P` asks on the
+  terminal. What it did do was write the password to the standard input
+  of `qssh`, which is what a session sends to the remote shell.
+- The audit log is created for its owner alone. A file that is already
+  there keeps its mode.
+
+For those who use qssh as a library: `QsshServerConfig` has two new public
+fields, `login_grace_time` and `max_startups`. Code that builds it with
+`QsshServerConfig::new` is not affected; code that writes the structure out
+field by field must name them.
 
 ## 0.7.1 (2026-12-03)
 

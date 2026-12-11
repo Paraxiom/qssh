@@ -3,7 +3,8 @@
 # Checks the default, --no-default-features and --all-features sets, on every target
 # platform, with build dependencies included (a C compiler such as `cc` is a build dependency).
 # Dev-dependencies are left out: they never ship.
-# Same check as paraxiom-pqc's. What it proves: no crate qssh is built from compiles or binds C.
+# Same check as paraxiom-pqc's. What it shows: none of the crates named below, the known ways
+# C comes in, is in the graph. It goes by name and does not read the crates' sources.
 # It says nothing about the toolchain (LLVM, the system's C library), which is C or C++ everywhere.
 set -euo pipefail
 cd "$(dirname "$0")/.."
