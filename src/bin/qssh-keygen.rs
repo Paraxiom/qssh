@@ -84,9 +84,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Create directory if needed
+    // Create directory if needed: for its owner alone, it will hold a
+    // private key. (An existing directory is left as it is.)
     if let Some(parent) = std::path::Path::new(&output_path).parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        }
     }
 
     // Generate the keypair
@@ -151,8 +155,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         comment
     );
 
-    // Write private key with restricted permissions
-    fs::write(&output_path, private_pem)?;
+    // Write the private key into a file that is its owner's alone from the
+    // moment it exists. Until 0.8.0 it was written first and restricted
+    // afterwards: a new file was readable by others (by the file mask) while
+    // the key went into it, and an existing file was written into as it was,
+    // whoever had it open. A file that is there is replaced, never reused.
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        match fs::remove_file(&output_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&output_path)?;
+        file.write_all(private_pem.as_bytes())?;
+        file.sync_all()?;
+    }
     let mut perms = fs::metadata(&output_path)?.permissions();
     perms.set_mode(0o600);
     fs::set_permissions(&output_path, perms)?;

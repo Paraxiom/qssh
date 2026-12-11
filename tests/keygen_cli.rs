@@ -131,3 +131,37 @@ fn test_private_key_format() {
     assert!(contents.contains("Algorithm: Falcon-512"));
     assert!(contents.trim_end().ends_with("-----END QSSH PRIVATE KEY-----"));
 }
+
+/// The private key goes into a file that is its owner's alone from the
+/// moment it exists. Until 0.8.0 it was written first and restricted
+/// afterwards, and a file that was already there was written into as it
+/// was: whoever held it open read the new key.
+#[test]
+fn a_private_key_is_not_written_into_a_file_others_can_read() {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let key_path = tmp_dir.path().join("id_falcon");
+    // A file of that name that everyone may read, and someone who has it open.
+    std::fs::write(&key_path, "nothing secret yet\n").unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut held_by_another = std::fs::File::open(&key_path).unwrap();
+
+    let (code, stderr) = run_keygen(&["-t", "falcon512", "-y", "-f", key_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let mut seen = String::new();
+    held_by_another.seek(SeekFrom::Start(0)).unwrap();
+    held_by_another.read_to_string(&mut seen).unwrap();
+    assert!(!seen.contains("PRIVATE KEY"), "the key was written into the file that was open");
+    assert!(std::fs::read_to_string(&key_path).unwrap().contains("PRIVATE KEY"));
+    assert_eq!(std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // A directory made for the key is its owner's alone.
+    let new_dir = tmp_dir.path().join("made").join("for-keys");
+    let (code, stderr) =
+        run_keygen(&["-t", "falcon512", "-y", "-f", new_dir.join("id_falcon").to_str().unwrap()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(std::fs::metadata(&new_dir).unwrap().permissions().mode() & 0o777, 0o700);
+}
