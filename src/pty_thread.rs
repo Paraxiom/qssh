@@ -23,23 +23,55 @@ pub fn dup_cloexec(fd: RawFd) -> RawFd {
 }
 
 impl PtyThread {
+    /// A new terminal. Neither of its descriptors may be inherited by a
+    /// process this daemon starts (see `dup_cloexec`); the session's own
+    /// shell gets the shell side as its standard streams, which is all it
+    /// needs.
+    #[cfg(target_os = "linux")]
+    pub fn new() -> Result<Self> {
+        // Both sides are opened close-on-exec, in the one call that opens
+        // them. `openpty` followed by `fcntl` leaves a moment in which
+        // another thread of the daemon can start another session's
+        // process, which then holds this terminal.
+        let failed = || QsshError::Io(std::io::Error::last_os_error());
+        let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if master_fd < 0 {
+            return Err(failed());
+        }
+        // From here on a drop closes what is open.
+        let mut pty = Self { master_fd, slave_fd: -1 };
+        let mut name = [0 as libc::c_char; 128];
+        unsafe {
+            if libc::grantpt(master_fd) != 0 || libc::unlockpt(master_fd) != 0 {
+                return Err(failed());
+            }
+            let error = libc::ptsname_r(master_fd, name.as_mut_ptr(), name.len());
+            if error != 0 {
+                return Err(QsshError::Io(std::io::Error::from_raw_os_error(error)));
+            }
+            pty.slave_fd = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+        }
+        if pty.slave_fd < 0 {
+            return Err(failed());
+        }
+        Ok(pty)
+    }
+
+    /// A new terminal. Here the descriptors are made close-on-exec after
+    /// they are opened: this system's `posix_openpt` does not take the
+    /// flag, and a process started by another thread in between still
+    /// inherits them.
+    #[cfg(not(target_os = "linux"))]
     pub fn new() -> Result<Self> {
         let mut master_fd: libc::c_int = 0;
         let mut slave_fd: libc::c_int = 0;
-        
+
         unsafe {
-            #[cfg(target_os = "linux")]
-            let result = libc::openpty(&mut master_fd, &mut slave_fd, 
-                           std::ptr::null_mut(), 
-                           std::ptr::null(), 
-                           std::ptr::null());
-            
-            #[cfg(target_os = "macos")]
-            let result = libc::openpty(&mut master_fd, &mut slave_fd, 
-                           std::ptr::null_mut(), 
-                           std::ptr::null_mut(), 
+            let result = libc::openpty(&mut master_fd, &mut slave_fd,
+                           std::ptr::null_mut(),
+                           std::ptr::null_mut(),
                            std::ptr::null_mut());
-            
+
             if result != 0 {
                 return Err(QsshError::Io(std::io::Error::last_os_error()));
             }
@@ -47,9 +79,6 @@ impl PtyThread {
 
         // From here on a drop closes both.
         let pty = Self { master_fd, slave_fd };
-        // Neither side may be inherited by a process this daemon starts
-        // (see `dup_cloexec`); the session's own shell gets the shell side
-        // as its standard streams, which is all it needs.
         for fd in [master_fd, slave_fd] {
             let set = unsafe {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
