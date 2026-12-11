@@ -144,9 +144,34 @@ impl QsshAgent {
             std::fs::remove_file(&self.socket_path)?;
         }
 
-        // Create socket directory if needed
-        if let Some(parent) = self.socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        // The socket's directory: made for its owner alone if it is not
+        // there, and refused if it is somebody else's. Until 0.8.0 any
+        // directory that was there was used, and the default one is
+        // `/tmp/qssh-agent-<pid>`: another user of the machine who made
+        // those directories first owned the place of the socket, could put
+        // a socket of their own there, and was then sent the private keys
+        // that `qssh-add` adds.
+        if let Some(parent) = self.socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+            if !parent.exists() {
+                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+            }
+            let metadata = std::fs::metadata(parent)?;
+            let me = unsafe { libc::geteuid() };
+            let others_write = metadata.mode() & 0o022 != 0;
+            let sticky = metadata.mode() & 0o1000 != 0;
+            if !metadata.is_dir()
+                || (metadata.uid() != me && metadata.uid() != 0)
+                || (others_write && !sticky)
+            {
+                return Err(QsshError::Config(format!(
+                    "the agent's socket would be in {}, which belongs to uid {} with mode {:o}: \
+                     others could replace the socket. Give a directory of your own",
+                    parent.display(),
+                    metadata.uid(),
+                    metadata.mode() & 0o7777
+                )));
+            }
         }
 
         // Bind to Unix socket
@@ -507,7 +532,15 @@ async fn handle_request(
         }
 
         AgentMessage::Lock { passphrase } => {
-            *lock_passphrase.write().await = Some(passphrase);
+            // A locked agent is not locked again: until 0.8.0 a second
+            // `Lock` replaced the passphrase, so whoever reached the socket
+            // (the far end of a forwarded agent included) unlocked the agent
+            // with a passphrase of their own choice.
+            let mut lock = lock_passphrase.write().await;
+            if lock.is_some() {
+                return Ok(AgentMessage::Error("Agent is already locked".into()));
+            }
+            *lock = Some(passphrase);
             Ok(AgentMessage::Locked)
         }
 
@@ -583,8 +616,11 @@ impl Default for AgentClient {
 impl AgentClient {
     /// Create new agent client
     pub fn new() -> Self {
-        let socket_path = std::env::var("QSSH_AUTH_SOCK")
-            .unwrap_or_else(|_| format!("/tmp/qssh-agent-{}", std::process::id()));
+        // Without `QSSH_AUTH_SOCK` there is no agent to reach, and
+        // `connect` says so. (Until 0.8.0 a path in `/tmp` made of this
+        // process's own number was tried, which no agent listens on and
+        // which another user of the machine could.)
+        let socket_path = std::env::var("QSSH_AUTH_SOCK").unwrap_or_default();
 
         Self {
             socket_path: PathBuf::from(socket_path),
@@ -598,6 +634,11 @@ impl AgentClient {
 
     /// Connect to the agent
     pub async fn connect(&self) -> Result<UnixStream> {
+        if self.socket_path.as_os_str().is_empty() {
+            return Err(QsshError::Connection(
+                "QSSH_AUTH_SOCK is not set: is qssh-agent running?".into(),
+            ));
+        }
         UnixStream::connect(&self.socket_path).await
             .map_err(|e| QsshError::Connection(format!("Failed to connect to agent: {}", e)))
     }

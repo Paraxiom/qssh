@@ -23,6 +23,63 @@ mod tests {
         assert!(agent.lock_passphrase.read().await.is_none());
     }
 
+    /// What anyone who reaches the socket can ask, the far end of a
+    /// forwarded agent included. Until 0.8.0 a second `Lock` replaced the
+    /// passphrase: lock with your own, unlock with your own.
+    #[tokio::test]
+    async fn a_locked_agent_is_not_locked_again_with_another_passphrase() {
+        let keys = Arc::new(RwLock::new(HashMap::new()));
+        let lock = Arc::new(RwLock::new(None));
+        let owners = || "the owner's".to_string();
+        let mine = || "mine".to_string();
+
+        let answer = handle_request(AgentMessage::Lock { passphrase: owners() }, &keys, &lock).await.unwrap();
+        assert!(matches!(answer, AgentMessage::Locked));
+        let answer = handle_request(AgentMessage::Lock { passphrase: mine() }, &keys, &lock).await.unwrap();
+        assert!(matches!(answer, AgentMessage::Error(_)), "a locked agent was locked again");
+        let answer = handle_request(AgentMessage::Unlock { passphrase: mine() }, &keys, &lock).await.unwrap();
+        assert!(matches!(answer, AgentMessage::Error(_)), "unlocked with a passphrase that is not the owner's");
+        assert!(lock.read().await.is_some());
+        let answer = handle_request(AgentMessage::Unlock { passphrase: owners() }, &keys, &lock).await.unwrap();
+        assert!(matches!(answer, AgentMessage::Unlocked));
+    }
+
+    /// Until 0.8.0 the agent used whatever directory was there for its
+    /// socket, and its default is a predictable name in `/tmp`.
+    #[tokio::test]
+    async fn the_agent_does_not_put_its_socket_where_others_could_replace_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = TempDir::new().unwrap();
+
+        // A directory that everyone may write (and that is not sticky).
+        let open = temp_dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let agent = QsshAgent::new(open.join("agent.sock"));
+        let started = timeout(Duration::from_millis(500), agent.start()).await;
+        assert!(matches!(started, Ok(Err(_))), "the agent serves from a directory anyone may write");
+        assert!(!open.join("agent.sock").exists());
+
+        // A directory that is not there is made for the owner alone, and
+        // the agent serves (until this test stops waiting).
+        let own = temp_dir.path().join("own");
+        let agent = QsshAgent::new(own.join("agent.sock"));
+        assert!(timeout(Duration::from_millis(300), agent.start()).await.is_err());
+        assert_eq!(std::fs::metadata(&own).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    /// Without `QSSH_AUTH_SOCK` there is no agent. Until 0.8.0 the client
+    /// then tried `/tmp/qssh-agent-<its own process number>`.
+    #[tokio::test]
+    async fn without_the_variable_no_path_in_tmp_is_tried() {
+        let client = AgentClient::with_socket(PathBuf::new());
+        let refusal = client.connect().await.unwrap_err().to_string();
+        assert!(refusal.contains("QSSH_AUTH_SOCK"), "{refusal}");
+        if std::env::var_os("QSSH_AUTH_SOCK").is_none() {
+            assert!(AgentClient::new().socket_path.as_os_str().is_empty());
+        }
+    }
+
     /// Test adding and retrieving keys
     #[tokio::test]
     async fn test_add_and_list_keys() {
