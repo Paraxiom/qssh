@@ -1,6 +1,6 @@
 # Security advisory: qssh 0.7.1 and earlier
 
-**Fixed in:** qssh 0.8.0 (same protocol, 0.5)
+**Fixed in:** qssh 0.8.0 (same protocol, 0.5), 2026-12-11
 **Affected:** qssh 0.7.1 and earlier releases (the crates.io crate and
 programs built from it); ranges per issue below
 **Severity:** high (issues 1 to 3), medium (issues 4 to 6), low (issue 7).
@@ -336,10 +336,13 @@ separately and will be announced in SECURITY.md.
 - `a_connection_whose_task_panics_leaves_the_table` tests the new code;
   that the entry stayed before the fix comes from reading.
 - No test covers the line that is no longer written to the log (issue 4).
-- 0.7.1 and 0.8.0 programs were run against each other in both directions
-  (commands, git and rsync over `qssh`, and `qscp`) before these fixes were
-  added to 0.8.0, and not again after them. Sessions at a keyboard,
-  forwarding and the agent were not tried between the two versions.
+- The two versions were run against each other on Linux, with these fixes
+  in 0.8.0: the `qssh` and `qscp` programs of 0.7.1 against the server code
+  of 0.8.0, and those of 0.8.0 against the server code of 0.7.1 (commands,
+  git and rsync over `qssh`; files and directories with `qscp`). The server
+  was the library's, started by the tests, and not the `qsshd` program.
+  Sessions at a keyboard, forwarding and the agent were not tried between
+  the two versions.
 
 ## Credit
 
