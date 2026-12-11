@@ -185,12 +185,15 @@ impl Account {
         Ok(identity)
     }
 
-    /// Give a file the daemon created for this session (an agent socket, a
-    /// terminal) to the account. Nothing to do when the daemon already runs
-    /// as the account.
+    /// Give a file the daemon created for this session (an agent socket,
+    /// its directory) to the account. Nothing to do when the daemon already
+    /// runs as the account.
+    ///
+    /// The file named, never what a link of that name points to: a daemon
+    /// that runs as root must not be led to give away another file.
     pub fn give(&self, path: &std::path::Path) -> Result<()> {
         if self.session_identity()? == SessionIdentity::SwitchFromRoot {
-            std::os::unix::fs::chown(path, Some(self.uid), Some(self.gid))?;
+            std::os::unix::fs::lchown(path, Some(self.uid), Some(self.gid))?;
         }
         Ok(())
     }
@@ -360,6 +363,25 @@ mod tests {
         assert!(root.session_identity().is_err());
         let mut cmd = tokio::process::Command::new("/usr/bin/id");
         assert!(root.prepare_command(&mut cmd).is_err());
+    }
+
+    /// Needs root (`sudo cargo test -- --ignored as_root`): what is given
+    /// to an account is the file named, not the file a link of that name
+    /// points to. (Until 0.8.0 `give` followed links.)
+    #[test]
+    #[ignore = "needs root"]
+    fn as_root_giving_a_link_does_not_give_what_it_points_to() {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(unsafe { libc::geteuid() }, 0, "run this test as root");
+        let nobody = Account::lookup("nobody").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("roots-file");
+        let link = dir.path().join("agent.0");
+        std::fs::write(&target, "root's").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        nobody.give(&link).unwrap();
+        assert_eq!(std::fs::metadata(&target).unwrap().uid(), 0, "the link was followed");
+        assert_eq!(std::fs::symlink_metadata(&link).unwrap().uid(), nobody.uid);
     }
 
     /// Needs root (`sudo cargo test -- --ignored as_root`): the child must
