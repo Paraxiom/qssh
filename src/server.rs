@@ -48,6 +48,16 @@ pub struct QsshServerConfig {
     pub password_authentication: bool,
     /// Who may reach a listener a client asks of this server (`-R`).
     pub gateway_ports: GatewayPorts,
+    /// How long a connection has to log in, from its first byte to the end
+    /// of its handshake; after that it is closed (as OpenSSH's
+    /// `LoginGraceTime`). Until 0.8.0 there was no limit: a connection that
+    /// sent nothing was kept for ever.
+    pub login_grace_time: std::time::Duration,
+    /// How many connections may be logging in at the same time (as the
+    /// last number of OpenSSH's `MaxStartups`); one more is closed at
+    /// once. `max_connections` counts only the connections that have
+    /// logged in.
+    pub max_startups: usize,
 }
 
 /// Who may reach a listener a client asks of the server, as OpenSSH's
@@ -96,6 +106,8 @@ impl QsshServerConfig {
             trusted_user_ca_keys: Vec::new(),
             password_authentication: true,
             gateway_ports: GatewayPorts::No,
+            login_grace_time: std::time::Duration::from_secs(120),
+            max_startups: 100,
         })
     }
 
@@ -125,13 +137,27 @@ impl QsshServer {
             .map_err(|e| QsshError::Connection(format!("Failed to bind: {}", e)))?;
         
         log::info!("QSSH server listening on {}", self.config.listen_addr);
-        
+
+        // One permit per connection that has not logged in yet.
+        let startups = Arc::new(tokio::sync::Semaphore::new(self.config.max_startups));
+
         loop {
-            let (stream, addr) = listener.accept().await
-                .map_err(|e| QsshError::Connection(format!("Accept failed: {}", e)))?;
-            
+            // An error here is about one connection, or about what this
+            // process has left (descriptors, memory): never a reason to
+            // stop serving the sessions that are open. Until 0.8.0 any
+            // error ended the daemon, and running out of descriptors is
+            // something a client that has not logged in could cause.
+            let (stream, addr) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    log::error!("Accept failed: {}", e);
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+
             log::info!("New connection from {}", addr);
-            
+
             // Check connection limit
             {
                 let connections = self.connections.lock().await;
@@ -140,14 +166,24 @@ impl QsshServer {
                     continue;
                 }
             }
-            
+            let startup = match startups.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    log::warn!(
+                        "{} connections are logging in already, rejecting {}",
+                        self.config.max_startups, addr
+                    );
+                    continue;
+                }
+            };
+
             // Handle connection
             let config = self.config.clone();
             let connections = self.connections.clone();
-            
+
             let addr_str = addr.to_string();
             tokio::spawn(async move {
-                if let Err(e) = handle_connection(stream, config, connections, &addr_str).await {
+                if let Err(e) = handle_connection(stream, config, connections, &addr_str, startup).await {
                     log::error!("Connection error: {}", e);
                 }
             });
@@ -273,6 +309,7 @@ async fn handle_connection(
     config: QsshServerConfig,
     connections: Arc<Mutex<HashMap<String, ClientConnection>>>,
     remote_addr: &str,
+    startup: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     let audit = &config.audit;
     audit.log("connect", None, Some(remote_addr), None, true).await;
@@ -283,7 +320,17 @@ async fn handle_connection(
         .with_qkd_endpoint(config.qkd_endpoint.clone())
         .with_trusted_user_cas(config.trusted_user_ca_keys.clone())
         .with_password_auth(config.password_authentication);
-    let (transport, username, restrictions) = match handshake.perform().await {
+    // The whole handshake, the login included, within the grace time.
+    let performed = match tokio::time::timeout(config.login_grace_time, handshake.perform()).await {
+        Ok(performed) => performed,
+        Err(_) => Err(QsshError::Connection(format!(
+            "no login within {} seconds",
+            config.login_grace_time.as_secs()
+        ))),
+    };
+    // Logged in or gone: no longer one of the connections that are logging in.
+    drop(startup);
+    let (transport, username, restrictions) = match performed {
         Ok(result) => {
             audit.log("auth", Some(&result.1), Some(remote_addr), Some("handshake success"), true).await;
             result

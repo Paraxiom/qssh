@@ -57,6 +57,15 @@ struct Args {
     #[clap(long, default_value = "100")]
     max_connections: usize,
 
+    /// Seconds a connection has to log in before it is closed
+    #[clap(long, default_value = "120", value_name = "SECONDS")]
+    login_grace_time: u64,
+
+    /// Maximum connections that are logging in at the same time; one more
+    /// is closed at once. (--max-connections counts those that have logged in.)
+    #[clap(long, default_value = "100")]
+    max_startups: usize,
+
     /// Refuse every login with a password. (Without this option an account
     /// may log in with a password only if `qssh-passwd` gave it one; the
     /// system's passwords are never read.)
@@ -209,6 +218,12 @@ async fn async_main(args: Args) {
     };
 
     config.max_connections = args.max_connections;
+    if args.login_grace_time == 0 || args.max_startups == 0 {
+        eprintln!("--login-grace-time and --max-startups must be at least 1");
+        process::exit(1);
+    }
+    config.login_grace_time = std::time::Duration::from_secs(args.login_grace_time);
+    config.max_startups = args.max_startups;
 
     // Determine transport type
     let quantum_native = !args.classical;
