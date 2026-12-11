@@ -12,26 +12,48 @@
 /// Whether this build can make https requests.
 pub const HTTPS: bool = cfg!(feature = "https");
 
-/// A client builder, with the TLS provider in place when the build has one.
+/// A client builder for requests to no particular address, with the TLS
+/// provider in place when the build has one. It follows no redirect and
+/// uses no proxy; see [`client_builder_for`].
 pub fn client_builder() -> reqwest::ClientBuilder {
+    builder().no_proxy()
+}
+
+/// No redirect is followed; the proxy is the caller's business.
+fn builder() -> reqwest::ClientBuilder {
     #[cfg(feature = "https")]
     {
         // An error here means a provider is already installed for this process, by an
         // earlier call or by the program qssh is a library of. That one stays.
         let _ = rustls_rustcrypto::provider().install_default();
     }
-    // What is sent goes to the address that was given and nowhere else:
-    // - no redirect is followed. reqwest follows up to ten by default and
-    //   sends the body of a request again to wherever a 307 or 308 points,
-    //   another machine or plain http included. The guard checks where its
-    //   judge is (`JudgeOffMachine`) and that check is about the address in
-    //   its settings: whoever answers there must not be able to move the
-    //   log lines elsewhere;
-    // - no proxy is taken from the environment (`HTTP_PROXY`, `ALL_PROXY`):
-    //   with one, a request "to this machine" goes to the proxy.
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+}
+
+/// A client builder for requests to `endpoint`.
+///
+/// What is sent goes to the address that was given and nowhere else:
+/// - no redirect is followed. reqwest follows up to ten by default and
+///   sends the body of a request again to wherever a 307 or 308 points,
+///   another machine or plain http included. The guard checks where its
+///   judge is (`JudgeOffMachine`) and that check is about the address in
+///   its settings: whoever answers there must not be able to move the
+///   log lines elsewhere;
+/// - a request to this machine (`localhost` or a loopback address, what
+///   the guard calls on this machine) uses no proxy, whatever
+///   `HTTP_PROXY` or `ALL_PROXY` say: with one, a request "to this
+///   machine" goes to the proxy.
+///
+/// A request to another machine uses the proxy the environment names, as
+/// reqwest reads it (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`):
+/// where the only way out is a proxy, that is how the judge, the key
+/// manager or the random number service is reached.
+pub fn client_builder_for(endpoint: &str) -> reqwest::ClientBuilder {
+    if crate::guard::endpoint_is_local(endpoint) {
+        builder().no_proxy()
+    } else {
+        builder()
+    }
 }
 
 /// Says whether this build can call `url`, and if it cannot, why.

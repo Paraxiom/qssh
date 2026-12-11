@@ -106,7 +106,7 @@ fn sha256_of(path: &Path) -> std::io::Result<String> {
 
 /// Ask the judge about `lines`. The answer's text, or why there is none.
 async fn ask_judge(judge: &JudgeSettings, lines: &[String]) -> Result<String, String> {
-    let client = qssh::http::client_builder()
+    let client = qssh::http::client_builder_for(&judge.endpoint)
         .timeout(judge.timeout)
         .build()
         .map_err(|e| e.to_string())?;
