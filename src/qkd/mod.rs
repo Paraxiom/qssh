@@ -234,7 +234,7 @@ impl QkdClient {
 
     /// Probe a network QKD endpoint to check if it's available
     async fn probe_network_endpoint(endpoint: &str) -> std::result::Result<bool, String> {
-        let client = crate::http::client_builder()
+        let client = crate::http::client_builder_for(endpoint)
             .timeout(std::time::Duration::from_secs(3))
             .build()
             .map_err(|e| format!("HTTP client error: {}", e))?;

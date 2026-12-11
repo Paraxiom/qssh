@@ -36,7 +36,7 @@ impl EtsiQkdClient {
     ) -> Result<Self> {
         log::info!("Creating ETSI QKD client for endpoint: {}", endpoint);
 
-        let mut client_builder = crate::http::client_builder();
+        let mut client_builder = crate::http::client_builder_for(endpoint);
 
         // Load client certificate and key
         if cert_path.exists() {

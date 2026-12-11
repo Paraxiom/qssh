@@ -79,4 +79,25 @@ async fn a_request_goes_to_the_address_given_and_nowhere_else() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(sent_to_proxy.try_recv().is_err(), "a request to this machine was sent to the proxy");
     assert!(sent_to_judge.recv().await.unwrap().contains(LINES));
+    // The same with the client for that address, by name too.
+    for address in [format!("http://{judge}"), format!("http://localhost:{}", judge.port())] {
+        let client = qssh::http::client_builder_for(&address).timeout(Duration::from_secs(5)).build().unwrap();
+        let _ = client.post(format!("{address}/v1/chat/completions")).body(LINES).send().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(sent_to_proxy.try_recv().is_err(), "a request to {address} was sent to the proxy");
+        assert!(sent_to_judge.recv().await.unwrap().contains(LINES));
+    }
+
+    // 3. Another machine is reached through the proxy the environment
+    // names: where a proxy is the only way out there is no other way to
+    // reach a judge that is elsewhere. (The name is one that does not
+    // exist: without the proxy this request goes nowhere.)
+    let elsewhere = "http://judge.example.invalid";
+    let client = qssh::http::client_builder_for(elsewhere).timeout(Duration::from_secs(5)).build().unwrap();
+    let _ = client.post(format!("{elsewhere}/v1/chat/completions")).body(LINES).send().await;
+    let through_proxy = tokio::time::timeout(Duration::from_secs(5), sent_to_proxy.recv()).await;
+    assert!(
+        through_proxy.is_ok_and(|sent| sent.is_some_and(|sent| sent.contains(LINES))),
+        "a request to another machine did not go through the proxy of the environment"
+    );
 }

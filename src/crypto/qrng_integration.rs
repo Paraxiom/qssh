@@ -162,7 +162,7 @@ impl QuantumRng {
     /// Fetch entropy from an HTTP QRNG endpoint
     async fn fetch_http_entropy(endpoint: &str, num_bytes: usize) -> std::result::Result<Vec<u8>, String> {
         crate::http::check_url(endpoint)?;
-        let client = crate::http::client_builder()
+        let client = crate::http::client_builder_for(endpoint)
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .map_err(|e| format!("HTTP client error: {}", e))?;
