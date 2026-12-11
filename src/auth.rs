@@ -97,6 +97,7 @@ impl AuthorizedKeysManager {
         log::info!("Looking for authorized_keys at: {:?}", keys_path);
         
         // Load keys from file
+        check_keys_directories(&keys_path, &home, &owners)?;
         let keys = self.load_keys_from_file(&keys_path, &owners).await?;
         
         // Update cache
@@ -114,7 +115,8 @@ impl AuthorizedKeysManager {
     /// packaged service) reads it for a client that has not logged in yet.
     /// So it is read only if it is an ordinary file of at most
     /// [`MAX_AUTHORIZED_KEYS_BYTES`], owned by one of `owners`, that nobody
-    /// but its owner may write (as OpenSSH's `StrictModes` asks). Until
+    /// but its owner may write, in directories of which the same is true
+    /// (`check_keys_directories`), as OpenSSH's `StrictModes` asks. Until
     /// 0.8.0 none of this was checked: a file that others could write let
     /// them in as the account, and a link to `/dev/zero` was read until
     /// the daemon had no memory left.
@@ -281,6 +283,50 @@ fn read_keys_file(path: &Path, owners: &[u32]) -> Result<String> {
         return Err(refused(format!("it is larger than {} bytes", MAX_AUTHORIZED_KEYS_BYTES)));
     }
     Ok(text)
+}
+
+/// Whether the directories of an authorized_keys file can be trusted: each
+/// one from the file's own up to the account's home (up to `/` when the
+/// file is somewhere else, through a link) is owned by one of `owners` and
+/// is writable by nobody but its owner. Whoever can write one of them can
+/// put another file under the name, for instance a link to any file of the
+/// account's that holds a key line, and that file would pass the checks of
+/// `read_keys_file`.
+///
+/// A file that is not there is not this function's business: opening it
+/// says so.
+fn check_keys_directories(path: &Path, home: &Path, owners: &[u32]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(real) = std::fs::canonicalize(path) else { return Ok(()) };
+    let home = std::fs::canonicalize(home).ok();
+    let mut next = real.parent();
+    while let Some(dir) = next {
+        let metadata = std::fs::metadata(dir)?;
+        let why = if !owners.contains(&metadata.uid()) {
+            Some(format!("belongs to uid {}, neither the account nor the administrator", metadata.uid()))
+        } else if metadata.mode() & 0o022 != 0 {
+            Some(format!(
+                "may be written by others than its owner (mode {:o}); `chmod go-w` it",
+                metadata.mode() & 0o7777
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(QsshError::Config(format!(
+                "{} is not used: the directory {} {}",
+                path.display(),
+                dir.display(),
+                why
+            )));
+        }
+        if Some(dir) == home.as_deref() {
+            break;
+        }
+        next = dir.parent();
+    }
+    Ok(())
 }
 
 /// Create default authorized_keys manager for system
@@ -582,6 +628,64 @@ mod tests {
         mode(&huge, 0o644);
         let refusal = mgr.load_user_keys("huge").await.err().map(|e| e.to_string());
         assert!(refusal.is_some_and(|e| e.contains("larger")), "a file over the limit was read");
+    }
+
+    #[tokio::test]
+    async fn a_key_file_in_a_directory_others_may_write_is_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AuthorizedKeysManager::new(dir.path().to_path_buf());
+        let mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // An account whose home, key directory and key file are in order.
+        let account = |user: &str| {
+            let home = dir.path().join(user);
+            let qssh_dir = home.join(".qssh");
+            std::fs::create_dir_all(&qssh_dir).unwrap();
+            mode(&home, 0o755);
+            mode(&qssh_dir, 0o700);
+            let file = qssh_dir.join("authorized_keys");
+            std::fs::write(&file, "qssh-falcon512 AAAA user@host\n").unwrap();
+            mode(&file, 0o644);
+            (home, qssh_dir, file)
+        };
+        let refusal = |answer: Result<Vec<AuthorizedKey>>| answer.err().map(|e| e.to_string());
+
+        account("good");
+        assert_eq!(mgr.load_user_keys("good").await.unwrap().len(), 1);
+
+        // Whoever may write the directory can put another file under the name.
+        for (user, bits) in [("anyonedir", 0o777), ("groupdir", 0o775)] {
+            let (_, qssh_dir, _) = account(user);
+            mode(&qssh_dir, bits);
+            let why = refusal(mgr.load_user_keys(user).await);
+            assert!(
+                why.is_some_and(|e| e.contains("directory") && e.contains("may be written")),
+                "a key file in a directory of mode {bits:o} was read"
+            );
+        }
+
+        // And whoever may write the home can replace the directory.
+        let (home, _, _) = account("openhome");
+        mode(&home, 0o775);
+        let why = refusal(mgr.load_user_keys("openhome").await);
+        assert!(why.is_some_and(|e| e.contains("directory")), "a key file in an open home was read");
+
+        // A link to a file elsewhere is judged by where the file is.
+        let (home, _, file) = account("linked");
+        let elsewhere = dir.path().join("shared");
+        std::fs::create_dir(&elsewhere).unwrap();
+        mode(&elsewhere, 0o777);
+        std::fs::rename(&file, elsewhere.join("keys")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("keys"), &file).unwrap();
+        let why = refusal(mgr.load_user_keys("linked").await);
+        assert!(why.is_some_and(|e| e.contains("shared")), "a link into an open directory was followed");
+        // Inside the home it is as good as the file itself.
+        std::fs::rename(elsewhere.join("keys"), home.join("keys")).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(home.join("keys"), &file).unwrap();
+        assert_eq!(mgr.load_user_keys("linked").await.unwrap().len(), 1);
     }
 
     #[test]
