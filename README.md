@@ -120,7 +120,7 @@ qssh is part of the Paraxiom post-quantum infrastructure stack:
 | Project | Description | Lean 4 lemmas (build-reproduced, 2026-09-07) |
 |---|---|---|
 | [qssl](https://github.com/Paraxiom/qssl) | PQ TLS, 12 cipher suites | 100 |
-| [PQTG](https://github.com/Paraxiom/pq-transport-gateway) | PQ transport gateway for QKD key delivery (ETSI GS QKD 014), validated on a commercial QKD link | 111 |
+| [PQTG](https://github.com/Paraxiom/pq-transport-gateway) | PQ transport gateway for QKD key delivery (ETSI GS QKD 014) | 111 |
 | [QuantumHarmony](https://github.com/Paraxiom/quantum-harmony-node-public) | PQ L1 blockchain, live testnet | 142 |
 
 The counts above are what `lake build` reproduces today. Earlier published
