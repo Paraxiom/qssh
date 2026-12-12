@@ -1266,6 +1266,12 @@ async fn handle_agent_forward_channel(
             return Err(QsshError::Connection(format!("Failed to connect to local agent: {}", e)));
         }
     };
+    // What the far end sends goes to the user's own agent and to nobody
+    // else's socket.
+    if let Err(e) = crate::agent::check_agent_peer(&agent_stream, std::path::Path::new(&auth_sock)) {
+        refuse(transport.clone()).await;
+        return Err(e);
+    }
 
     // Registered before the accept is sent: what the server sends right
     // after the accept must find its way.

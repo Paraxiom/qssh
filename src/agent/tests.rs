@@ -10,6 +10,36 @@ mod tests {
     use fn_dsa::KeyPairGenerator as _;
     use signature::Keypair as _;
 
+    /// A client sends nothing to a socket that another account serves:
+    /// the user's own agent, or root's (a forwarded agent under a root
+    /// daemon), and nobody else's.
+    #[test]
+    fn only_the_user_or_root_may_serve_the_users_agent() {
+        assert!(may_serve_an_agent(1000, 1000));
+        assert!(may_serve_an_agent(0, 1000));
+        assert!(!may_serve_an_agent(1001, 1000));
+        assert!(!may_serve_an_agent(1000, 0));
+    }
+
+    /// Among one's own processes the check lets the conversation through.
+    #[tokio::test]
+    async fn a_socket_of_ones_own_is_accepted_and_a_file_is_not_replaced() {
+        let temp_dir = TempDir::new().unwrap();
+        let socket_path = temp_dir.path().join("own.sock");
+        let listener = bind_socket(&socket_path).unwrap();
+        let agent = QsshAgent::new(socket_path.clone());
+        let serving = tokio::spawn(async move { agent.serve(listener).await });
+        let client = AgentClient::with_socket(socket_path.clone());
+        assert!(client.list_keys().await.unwrap().is_empty());
+        serving.abort();
+
+        let file = temp_dir.path().join("a-file");
+        std::fs::write(&file, "kept").unwrap();
+        let refused = bind_socket(&file).unwrap_err().to_string();
+        assert!(refused.contains("not a socket of yours"), "{refused}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+    }
+
     /// Test agent creation and initialization
     #[tokio::test]
     async fn test_agent_creation() {
