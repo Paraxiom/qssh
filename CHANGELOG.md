@@ -1,5 +1,5 @@
 # Changelog
-## 0.8.3 (unreleased): `paraxiom-pqc` 0.3.3
+## 0.8.3 (2026-12-12): `paraxiom-pqc` 0.3.3
 
 qssh takes ML-KEM from `paraxiom-pqc` 0.3.3 instead of 0.2.1. The 0.2 line is no
 longer supported by its authors. Same protocol (0.5), same key files.
