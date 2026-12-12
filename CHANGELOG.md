@@ -1,4 +1,31 @@
 # Changelog
+## 0.8.2 (unreleased): `slh-dsa` 0.2.0
+
+The crate behind qssh's SPHINCS+ keys and signatures (SLH-DSA-SHA2-128s)
+moves from `slh-dsa` 0.0.3 to 0.2.0, the current release, and `signature`
+from 2 to 3. Same protocol (0.5), same key files, same signatures.
+
+- **Checked against NIST's vectors.** `tests/slh_dsa_nist_vectors.rs` runs a
+  subset of NIST's known-answer vectors for this parameter set: key
+  generation, signing and verification. Which cases were kept, and from
+  which files, is in `tests/vectors/slh-dsa-sha2-128s/README.md`. They pass
+  with 0.0.3 as well. Passing vectors shows that the answers match on those
+  cases; it is not a validation or a certification.
+- **0.8.1 and 0.8.2 accept each other's keys and signatures.** Tried with the
+  two libraries in one program: a signature made by one is verified by the
+  other, and refused when the message, the key or one bit of it changes; key
+  bytes written by one are loaded by the other. The same key on the same
+  message gives the same signature bytes in both.
+- **Faster.** On one ARM Mac, optimized build: a key in about 13 ms where it
+  took 110, a signature in about 94 ms where it took 839, a verification in
+  about 0.1 ms where it took 0.86.
+- **New public function** `qssh::crypto::new_sphincs_key`, which qssh's own
+  code now uses to make a SPHINCS+ key.
+
+Tested: the whole suite on macOS and on Linux. Not tested: the programs of
+0.8.1 against a 0.8.2 server and the reverse; a certificate signed by one
+version and validated by the other.
+
 ## 0.8.1 (2026-12-12): three things that 0.8.0 left
 
 A review of 0.8.0's own fixes, which ended after 0.8.0 was out, found two
