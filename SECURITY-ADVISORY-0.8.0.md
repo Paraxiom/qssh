@@ -1,6 +1,7 @@
 # Security advisory: qssh 0.7.1 and earlier
 
-**Fixed in:** qssh 0.8.0 (same protocol, 0.5), 2026-12-11
+**Fixed in:** qssh 0.8.0 (same protocol, 0.5), 2026-12-11; 0.8.1 completes
+the fixes of issue 6 and of the `qscp` point of issue 7
 **Affected:** qssh 0.7.1 and earlier releases (the crates.io crate and
 programs built from it); ranges per issue below
 **Severity:** high (issues 1 to 3), medium (issues 4 and 5), low (issues 6
@@ -171,8 +172,8 @@ own cannot be used with `-J`.
   the directory first could put a socket of their own in its place, and
   receive what `qssh-add` sends. With the programs as released that is a
   lock passphrase and requests to list or remove keys, not a private key:
-  `qssh-add` cannot load a key file that `qssh-keygen` wrote (see
-  SECURITY.md), so it sends none. This advisory first said that the
+  up to 0.8.0 `qssh-add` cannot load a key file that `qssh-keygen` wrote
+  (0.8.1 corrects that), so it sends none. This advisory first said that the
   private key was sent and rated the issue medium. A program that adds a
   key through the library does send it.
 - Without `QSSH_AUTH_SOCK`, the client side tried a path in `/tmp` that no
@@ -189,6 +190,10 @@ may write (unless it is sticky, as `/tmp` is), or that is named through a
 link another account made, is refused, and the agent says so before it
 prints anything for the shell. Without `QSSH_AUTH_SOCK`, `qssh-add` says
 that the variable is not set. A locked agent refuses a lock request.
+0.8.1 completes this: the socket itself is bound before anything is
+printed, so a name that another user took first in a directory such as
+`/tmp` is refused too, and `qssh-add` sends nothing to a socket that
+another account serves.
 
 ### 7. Lower severity
 
@@ -205,9 +210,9 @@ that the variable is not set. A locked agent refuses a lock request.
   mask. The copy in progress had a name that could be predicted. 0.8.0
   gives a copy the file's permissions less the file mask, as `scp` does,
   and writes it for its owner alone while it arrives. A copy coming from a
-  server has a name that cannot be predicted. A copy going to a server
-  still has one that can, which this advisory first denied (see
-  SECURITY.md). *Affected: 0.7.0
+  server has a name that cannot be predicted. In 0.8.0 a copy going to a
+  server still has one that can, which this advisory first denied; 0.8.1
+  corrects it. *Affected: 0.7.0
   and 0.7.1; earlier releases were not checked for this.*
 - **SFTP and `qscp -p`:** a file dated before 1970, or a time no clock
   holds, ended the SFTP session or `qscp` with a panic; an SFTP read asked

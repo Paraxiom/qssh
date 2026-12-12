@@ -39,6 +39,8 @@ qssh has not had an external security audit.
 | 2026-12-11 | ≤ 0.7.1 | `qssh -P -J` sent the destination's password to every jump host. | 0.8.0 |
 | 2026-12-11 | ≤ 0.7.1 | `qssh-agent`: socket in a directory another user could own; a locked agent could be locked again by whoever reached its socket. | 0.8.0 |
 | 2026-12-11 | ≤ 0.7.1 | Lower severity: `qssh-keygen`, `qscp`, SFTP, web requests, `qssh-guard`, `qsshpass`, the audit log, dependency versions in the lock file (see the advisory). | 0.8.0 |
+| 2026-12-11 | 0.7.0 to 0.8.0 | `qscp`, copying to a server: the name of the copy in progress could be predicted, and a FIFO made first under that name was written into. Earlier releases were not checked for this. | 0.8.1 |
+| 2026-12-11 | ≤ 0.8.0 | `qssh-agent -s`: a name that another user's socket had taken first in a directory such as `/tmp` was given to the shell all the same. | 0.8.1 |
 
 Sessions established under the pre-0.4.2 default should be treated as having
 had no confidentiality against a passive attacker. Client authentication
@@ -49,10 +51,11 @@ intercepted by an active attacker.
 For the rows of 2026-12-11, "≤ 0.7.1" means 0.7.1 and the earlier releases
 whose sources were searched (0.4.4 to 0.7.0): see the advisory.
 
-## Known issues, not fixed in 0.8.0
+## Known issues, not fixed in 0.8.1
 
 From our reviews of 2026-10-14 and 2026-12-11. Each line was checked
-against the code of 0.8.0, unless it says otherwise.
+against the code of 0.8.0, unless it says otherwise; 0.8.1 changes only the
+agent, `qssh-add` and `qscp`.
 
 **Server**
 
@@ -100,22 +103,15 @@ against the code of 0.8.0, unless it says otherwise.
   seen: asked about as a first contact, or pinned anew under `accept-new`.
 - At the debug log level, more than lengths is written: by the server the
   text of commands, by the client whole messages it did not expect.
-- `qscp`, copying to a server: while it arrives the copy is its owner's
-  alone, but its name can be predicted (the advisory and the changelog of
-  0.8.0 first said otherwise). Until this is fixed, do not copy a private
-  file into a directory that other users of the server may write, such as
-  `/tmp`. Copies from a server are not concerned.
 
 **Agent**
 
-- `qssh-add` cannot load a private key file that `qssh-keygen` wrote: it
-  ends with "Unknown key type" for a Falcon key and "Failed to decode
-  private key" for a SPHINCS+ key. No other program puts a key into the
-  agent, so with the programs of 0.8.0 the agent holds no key. This is a
-  plain defect and not a security one; 0.7.1 has it too.
-- With `qssh-agent -s`, give a path in a directory of your own. A path
-  directly in a directory that every user may write, such as `/tmp`, is
-  accepted, and the agent does not check who made the socket's name first.
+- No qssh login uses a key held by the agent. Before 0.8.1 `qssh-add`
+  could not add a key that `qssh-keygen` wrote, so the agent held none.
+- The agent's socket is made and then restricted to its owner, in two
+  steps. In a directory of the agent's own nobody else reaches it
+  meanwhile; with `-s` and a name directly in a directory such as `/tmp`,
+  the file mask decides who can for that moment.
 - The lock passphrase is kept in memory as it was given and compared in
   the ordinary way; there is no limit on attempts.
 - A key added through the socket is not counted against the limit of 100

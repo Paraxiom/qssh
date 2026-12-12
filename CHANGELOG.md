@@ -1,4 +1,40 @@
 # Changelog
+## 0.8.1 (unreleased): three things that 0.8.0 left
+
+A review of 0.8.0's own fixes, which ended after 0.8.0 was out, found two
+limits in them and one program that did not work. Same protocol (0.5).
+
+- **`qssh-add` can add a key that `qssh-keygen` wrote.** In 0.8.0 and
+  before it could not: a Falcon key was "Unknown key type" and a SPHINCS+
+  key "Failed to decode private key", so the agent held no key. The kind
+  of key is now read from the public file, and the public file of `my.key`
+  is looked for as `my.key.pub`, where `qssh-keygen` writes it, and no
+  longer as `my.pub`. Two files that do not go together are refused. What
+  has not changed: no qssh login uses a key held by the agent. The agent
+  signs for whoever asks on its socket, and is forwarded with `-A`.
+- **`qscp`, copying to a server: the copy in progress has a name that
+  nobody can know beforehand.** The server's shell draws it from
+  `/dev/urandom` (it uses `od` and `tr` for that). In 0.8.0 the name ended
+  in the shell's process number, and the shell refused to write into a
+  file of that name that was already there, but not into a FIFO: another
+  user of the server who could write the destination directory (`/tmp`, a
+  shared directory) could make that FIFO first and read the file as it
+  arrived. Copies from a server were not concerned.
+- **`qssh-agent` binds its socket before it prints its name**, and hands
+  it to the agent it leaves running. In 0.8.0 only the socket's directory
+  was settled first: with `-s` and a name directly in `/tmp` that another
+  user had taken, the shell was given that name all the same, and the
+  agent left running failed with nowhere to say so. The program now fails
+  and prints nothing. A file under the name given with `-s` is left alone
+  unless it is a socket of the user's own (0.8.0 removed whatever was
+  there). The process number printed is the agent's, once.
+- **`qssh-add` and agent forwarding send nothing to a socket that another
+  account serves.** The process at the other end must be the user's own or
+  root's (a qsshd that runs as root serves a forwarded agent as root).
+
+Library: three new public functions, `qssh::agent::bind_socket`,
+`qssh::agent::check_agent_peer` and `QsshAgent::serve`.
+
 ## 0.8.0 (2026-12-11): no C in what qssh is built from, and security fixes
 
 Up to 0.7.1 three things brought C into the binaries: the `zstd` and `lz4`
