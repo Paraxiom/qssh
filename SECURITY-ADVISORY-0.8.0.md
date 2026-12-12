@@ -3,8 +3,12 @@
 **Fixed in:** qssh 0.8.0 (same protocol, 0.5), 2026-12-11
 **Affected:** qssh 0.7.1 and earlier releases (the crates.io crate and
 programs built from it); ranges per issue below
-**Severity:** high (issues 1 to 3), medium (issues 4 to 6), low (issue 7).
-The ratings are our own.
+**Severity:** high (issues 1 to 3), medium (issues 4 and 5), low (issues 6
+and 7). The ratings are our own.
+**Corrected 2026-12-11, after publication:** issue 6 is rated low and no
+longer medium, and no longer says that a private key is sent; the `qscp`
+point of issue 7 no longer says that the name of a copy in progress "is not
+reused". Each correction is explained where it stands.
 
 ## Summary
 
@@ -158,14 +162,19 @@ was not logged in to with the key.
 logged in to with the key only. A jump host that needs a password of its
 own cannot be used with `-J`.
 
-### 6. The agent: a socket others could take the place of, and a lock anyone could replace (medium)
+### 6. The agent: a socket others could take the place of, and a lock anyone could replace (low)
 
 *Affected: 0.7.1 and earlier (the lines are in every release searched).*
 
 - `qssh-agent` put its socket in `/tmp/qssh-agent-<pid>/` and used that
   directory if it was already there. Another user of the machine who made
   the directory first could put a socket of their own in its place, and
-  receive what `qssh-add` sends: the private key.
+  receive what `qssh-add` sends. With the programs as released that is a
+  lock passphrase and requests to list or remove keys, not a private key:
+  `qssh-add` cannot load a key file that `qssh-keygen` wrote (see
+  SECURITY.md), so it sends none. This advisory first said that the
+  private key was sent and rated the issue medium. A program that adds a
+  key through the library does send it.
 - Without `QSSH_AUTH_SOCK`, the client side tried a path in `/tmp` that no
   agent listens on and that another user could.
 - A locked agent accepted a second lock request, which replaced its
@@ -195,7 +204,10 @@ that the variable is not set. A locked agent refuses a lock request.
   that was its owner's alone arrived readable by everyone under the usual
   mask. The copy in progress had a name that could be predicted. 0.8.0
   gives a copy the file's permissions less the file mask, as `scp` does,
-  and writes it under a private name that is not reused. *Affected: 0.7.0
+  and writes it for its owner alone while it arrives. A copy coming from a
+  server has a name that cannot be predicted. A copy going to a server
+  still has one that can, which this advisory first denied (see
+  SECURITY.md). *Affected: 0.7.0
   and 0.7.1; earlier releases were not checked for this.*
 - **SFTP and `qscp -p`:** a file dated before 1970, or a time no clock
   holds, ended the SFTP session or `qscp` with a panic; an SFTP read asked

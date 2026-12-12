@@ -118,9 +118,11 @@ release does not fix.
   writing into it.
 - **`qscp`: a copy has the file's permissions less the file mask**, as
   `scp` gives. Before, without `-p`, a file that was its owner's alone
-  arrived readable by everyone. A copy that is arriving is private, under a
-  name that is not reused. **This changes behaviour:** copies of read-only
-  files are read-only.
+  arrived readable by everyone. A copy that is arriving is private.
+  (Corrected after publication: this entry said "under a name that is not
+  reused". That holds for a copy from a server; the name of a copy to a
+  server can still be predicted, see SECURITY.md.) **This changes
+  behaviour:** copies of read-only files are read-only.
 - **SFTP and `qscp -p`** no longer end with a panic on a file dated before
   1970 or on a time no clock holds. An SFTP read is answered with at most
   256 KiB, whatever length the client asks for. A connection whose task
