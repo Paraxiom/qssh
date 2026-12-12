@@ -300,8 +300,7 @@ pub async fn generate_sphincs_keypair_with_qrng(qrng_endpoint: Option<String>) -
     qrng.seed_from_quantum().await;
 
     // Use the quantum-seeded RNG for key generation
-    use slh_dsa::Sha2_128s;
-    let sk = slh_dsa::SigningKey::<Sha2_128s>::new(&mut qrng);
+    let sk = crate::crypto::new_sphincs_key(&mut qrng);
     let pk = sk.verifying_key().clone();
 
     if qrng.is_quantum_seeded() {

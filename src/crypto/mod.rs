@@ -15,6 +15,37 @@ use rand::RngCore;
 use signature::{Keypair as SignatureKeypair, Signer, Verifier};
 use slh_dsa::Sha2_128s;
 
+/// A generator of the `rand` 0.8 family, handed to code that asks for `rand_core` 0.10
+/// (slh-dsa 0.2). It cannot fail: like `rand` 0.8 itself, it panics if the system gives
+/// no random bytes.
+struct Rng10<'a, R: ?Sized>(&'a mut R);
+
+impl<R: RngCore + ?Sized> slh_dsa::signature::rand_core::TryRng for Rng10<'_, R> {
+    type Error = core::convert::Infallible;
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+        Ok(self.0.next_u32())
+    }
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+        Ok(self.0.next_u64())
+    }
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        self.0.fill_bytes(dst);
+        Ok(())
+    }
+}
+
+impl<R: RngCore + rand::CryptoRng + ?Sized> slh_dsa::signature::rand_core::TryCryptoRng
+    for Rng10<'_, R>
+{
+}
+
+/// A new SPHINCS+ (SLH-DSA-SHA2-128s) key from the given generator.
+pub fn new_sphincs_key<R: RngCore + rand::CryptoRng + ?Sized>(
+    rng: &mut R,
+) -> slh_dsa::SigningKey<Sha2_128s> {
+    slh_dsa::SigningKey::new(&mut Rng10(rng))
+}
+
 pub mod cipher_choice;
 #[cfg(feature = "hybrid-kex")]
 pub mod hybrid;
@@ -43,7 +74,7 @@ pub struct PqSignature {
 impl PqSignature {
     /// Generate new SLH-DSA (SPHINCS+) keypair
     pub fn new() -> Result<Self> {
-        let sk = slh_dsa::SigningKey::<Sha2_128s>::new(&mut OsRng);
+        let sk = new_sphincs_key(&mut OsRng);
         let pk = sk.verifying_key().clone();
         Ok(Self {
             sphincs_sk: sk.to_bytes().to_vec(),
@@ -91,7 +122,7 @@ impl PqKeyExchange {
         }
 
         // Generate SLH-DSA (SPHINCS+) keypair
-        let sphincs_signing = slh_dsa::SigningKey::<Sha2_128s>::new(&mut OsRng);
+        let sphincs_signing = new_sphincs_key(&mut OsRng);
         let sphincs_verifying = sphincs_signing.verifying_key().clone();
 
         // Generate FN-DSA (Falcon-512) keypair

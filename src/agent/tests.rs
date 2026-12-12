@@ -490,7 +490,7 @@ mod tests {
     }
 
     fn generate_test_sphincs_keys() -> (Vec<u8>, Vec<u8>) {
-        let sk = slh_dsa::SigningKey::<slh_dsa::Sha2_128s>::new(&mut aes_gcm::aead::OsRng);
+        let sk = crate::crypto::new_sphincs_key(&mut aes_gcm::aead::OsRng);
         let pk = sk.verifying_key().clone();
         (sk.to_bytes().to_vec(), pk.to_bytes().to_vec())
     }

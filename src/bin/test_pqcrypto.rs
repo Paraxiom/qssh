@@ -9,7 +9,7 @@ fn main() {
     println!("Generating SLH-DSA (SPHINCS+) keypair...");
     match std::panic::catch_unwind(|| {
         use aes_gcm::aead::OsRng;
-        let sk = slh_dsa::SigningKey::<slh_dsa::Sha2_128s>::new(&mut OsRng);
+        let sk = qssh::crypto::new_sphincs_key(&mut OsRng);
         let pk = sk.verifying_key().clone();
         (sk.to_bytes().to_vec(), pk.to_bytes().to_vec())
     }) {
