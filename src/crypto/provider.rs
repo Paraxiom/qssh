@@ -144,7 +144,7 @@ impl CryptoProvider for SphincsProvider {
         use slh_dsa::Sha2_128s;
 
         let _ = algorithm; // all variants use same params for now
-        let sk = slh_dsa::SigningKey::<Sha2_128s>::new(&mut aes_gcm::aead::OsRng);
+        let sk = crate::crypto::new_sphincs_key(&mut aes_gcm::aead::OsRng);
         let pk = sk.verifying_key().clone();
         Ok(KeyPair {
             algorithm: algorithm.to_string(),

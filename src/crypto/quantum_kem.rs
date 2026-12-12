@@ -31,7 +31,7 @@ impl QuantumKem {
     pub fn new() -> Result<Self> {
         log::info!("Generating quantum KEM with pure-Rust crypto");
 
-        let sphincs_signing = slh_dsa::SigningKey::<Sha2_128s>::new(&mut OsRng);
+        let sphincs_signing = crate::crypto::new_sphincs_key(&mut OsRng);
         let sphincs_verifying = sphincs_signing.verifying_key().clone();
 
         let mut falcon_sk = vec![0u8; fn_dsa::sign_key_size(FN_DSA_LOGN_512)];

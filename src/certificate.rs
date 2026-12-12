@@ -593,7 +593,7 @@ fn generate_ca_keypair(algorithm: PqAlgorithm) -> Result<(Vec<u8>, Vec<u8>)> {
             Ok((sk, pk))
         },
         PqAlgorithm::SphincsPlus => {
-            let sk = slh_dsa::SigningKey::<slh_dsa::Sha2_128s>::new(&mut aes_gcm::aead::OsRng);
+            let sk = crate::crypto::new_sphincs_key(&mut aes_gcm::aead::OsRng);
             let pk = sk.verifying_key().clone();
             Ok((sk.to_bytes().to_vec(), pk.to_bytes().to_vec()))
         },

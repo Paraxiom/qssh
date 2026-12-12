@@ -37,8 +37,8 @@ tokio = { version = "1.40", features = ["full"] }
 
 # Post-quantum signatures (pure Rust — no C FFI)
 fn-dsa = "0.3"
-slh-dsa = "0.0.3"
-signature = "2"
+slh-dsa = { version = "0.2.0", features = ["zeroize"] }
+signature = "3"
 
 # ML-KEM (FIPS 203) - replaces vulnerable Kyber
 # ML-KEM through paraxiom-pqc, which pins ml-kem 0.3.3 (the fix of the
