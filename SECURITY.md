@@ -108,10 +108,11 @@ agent, `qssh-add` and `qscp`.
 
 - No qssh login uses a key held by the agent. Before 0.8.1 `qssh-add`
   could not add a key that `qssh-keygen` wrote, so the agent held none.
-- The agent's socket is made and then restricted to its owner, in two
-  steps. In a directory of the agent's own nobody else reaches it
-  meanwhile; with `-s` and a name directly in a directory such as `/tmp`,
-  the file mask decides who can for that moment.
+- `qssh-add` checks that a private key file and the public file beside it
+  hold keys of the same kind, and not that they are one pair.
+- `qssh-agent -s <name>` replaces a socket of the user's own under that
+  name, also when an agent still serves it: that agent keeps its keys and
+  can no longer be reached.
 - The lock passphrase is kept in memory as it was given and compared in
   the ordinary way; there is no limit on attempts.
 - A key added through the socket is not counted against the limit of 100

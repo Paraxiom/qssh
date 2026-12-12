@@ -9,6 +9,7 @@
 //! beforehand by anyone.
 
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -207,4 +208,62 @@ fn a_file_under_the_sockets_name_is_left_alone() {
     assert!(!printed.contains("QSSH_AUTH_SOCK"), "{printed}");
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a socket of yours"));
+}
+
+/// The agent's socket is its owner's alone from the moment it is there.
+/// Until 0.8.1 it was made with the account's file mask and restricted
+/// afterwards; in between, under a mask of 000 and in a directory that
+/// others may enter, anyone could connect, and that connection was served
+/// once the agent started.
+///
+/// The moment is made long enough to look at with `strace`, which delays
+/// the call that restricts the socket by three seconds. Without `strace`,
+/// or where it may not trace, the test tries nothing and says so.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_socket_is_its_owners_alone_from_the_moment_it_is_made() {
+    if !Command::new("strace").arg("-V").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+        eprintln!("no strace on this machine: not tried");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let socket = dir.path().join("agent.sock");
+    let mut agent = Command::new("sh")
+        .arg("-c")
+        .arg(
+            "umask 000; exec strace -f -o /dev/null -e trace=chmod,fchmodat \
+             -e inject=chmod,fchmodat:delay_enter=3000000 \"$0\" -D -s \"$1\"",
+        )
+        .arg(AGENT)
+        .arg(&socket)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // A group of its own: ending `strace` alone would leave the agent.
+        .process_group(0)
+        .spawn()
+        .unwrap();
+
+    let started = Instant::now();
+    let mode = loop {
+        if let Ok(meta) = std::fs::symlink_metadata(&socket) {
+            break Some(meta.permissions().mode() & 0o777);
+        }
+        if agent.try_wait().unwrap().is_some() || started.elapsed() > Duration::from_secs(20) {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    unsafe { libc::kill(-(agent.id() as i32), libc::SIGKILL) };
+    let _ = agent.wait();
+
+    let Some(mode) = mode else {
+        eprintln!("strace could not start the agent here: not tried");
+        return;
+    };
+    assert_eq!(
+        mode & 0o077,
+        0,
+        "the socket was made with mode {mode:o}: until it is restricted, others can connect to the agent"
+    );
 }
