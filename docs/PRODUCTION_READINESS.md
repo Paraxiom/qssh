@@ -8,7 +8,7 @@ QSSH (Quantum-Secure Shell) is a post-quantum cryptographic replacement for SSH,
 
 **Version**: 0.4.0
 **Last Updated**: February 2026
-**Crypto Backend**: Pure Rust (fn-dsa 0.3 + slh-dsa 0.0.3) — zero C FFI
+**Crypto Backend**: Pure Rust (fn-dsa 0.3 + slh-dsa 0.2) — zero C FFI
 **Tests**: 229 passing (154 unit + 75 integration), 0 ignored, 0 warnings
 
 ### Production-Ready Features

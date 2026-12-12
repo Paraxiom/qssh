@@ -1,5 +1,5 @@
 # Changelog
-## 0.8.2 (unreleased): `slh-dsa` 0.2.0
+## 0.8.2 (2026-12-12): `slh-dsa` 0.2.0
 
 The crate behind qssh's SPHINCS+ keys and signatures (SLH-DSA-SHA2-128s)
 moves from `slh-dsa` 0.0.3 to 0.2.0, the current release, and `signature`
