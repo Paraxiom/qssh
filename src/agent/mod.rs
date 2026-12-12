@@ -137,27 +137,22 @@ impl QsshAgent {
         }
     }
 
-    /// Start the agent daemon
+    /// Start the agent daemon: binds its socket (`bind_socket`) and serves.
     pub async fn start(&self) -> Result<()> {
-        // Remove existing socket
-        if self.socket_path.exists() {
-            std::fs::remove_file(&self.socket_path)?;
-        }
+        let listener = bind_socket(&self.socket_path)?;
+        self.serve(listener).await
+    }
 
-        // The socket's directory: made for its owner alone if it is not
-        // there, and refused if it is somebody else's.
-        prepare_socket_directory(&self.socket_path)?;
-
-        // Bind to Unix socket
-        let listener = UnixListener::bind(&self.socket_path)?;
-
-        // Set socket permissions (owner only)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(&self.socket_path, permissions)?;
-        }
+    /// Serves on a socket that is already bound (`bind_socket`).
+    ///
+    /// The program binds the socket before it prints its name for the
+    /// shell, and hands it to the agent it leaves running: that agent has
+    /// no output any more, so a socket it could not bind would be seen by
+    /// nobody, and the shell would be left with a name that is not the
+    /// agent's.
+    pub async fn serve(&self, listener: std::os::unix::net::UnixListener) -> Result<()> {
+        listener.set_nonblocking(true)?;
+        let listener = UnixListener::from_std(listener)?;
 
         log::info!("QSSH Agent listening on {:?}", self.socket_path);
 
@@ -651,6 +646,74 @@ pub fn new_socket_directory() -> Result<PathBuf> {
     Err(QsshError::Io(last.unwrap_or_else(|| std::io::Error::other("no directory was made"))))
 }
 
+/// Binds an agent's socket, for its owner alone, in a directory that
+/// `prepare_socket_directory` accepts.
+///
+/// A socket of one's own that is there under that name (an agent that
+/// ended) is replaced. Anything else of that name is left as it is and
+/// refused: a file, or a socket that another account made first in a
+/// directory such as `/tmp`. (Until 0.8.1 whatever was there was removed,
+/// a file that was no socket included, and a socket that could not be
+/// removed was found out only by the agent left running, which has no
+/// output: `QSSH_AUTH_SOCK` had been printed already and named the other
+/// account's socket.)
+///
+/// Once this returns the name is the agent's: binding fails when
+/// something of that name exists, and in the directories accepted nobody
+/// else can take the socket away.
+pub fn bind_socket(socket_path: &Path) -> Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
+    prepare_socket_directory(socket_path)?;
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(found) => {
+            let me = unsafe { libc::geteuid() };
+            if !found.file_type().is_socket() || found.uid() != me {
+                return Err(QsshError::Config(format!(
+                    "{} is already there and is not a socket of yours (it belongs to uid {}): \
+                     the agent does not replace it. Give another path",
+                    socket_path.display(),
+                    found.uid()
+                )));
+            }
+            std::fs::remove_file(socket_path)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let listener = std::os::unix::net::UnixListener::bind(socket_path).map_err(|e| {
+        QsshError::Config(format!("the agent's socket {} cannot be made: {}", socket_path.display(), e))
+    })?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Whether the process that serves a socket may be the user's agent: the
+/// user's own, or root's (a `qsshd` that runs as root serves the socket of
+/// a forwarded agent as root).
+fn may_serve_an_agent(server_uid: u32, my_uid: u32) -> bool {
+    server_uid == my_uid || server_uid == 0
+}
+
+/// Refuses an agent's socket that another account serves, before anything
+/// is sent to it. What is sent to an agent includes private keys
+/// (`qssh-add`) and the passphrase that locks it.
+pub fn check_agent_peer(stream: &UnixStream, socket_path: &Path) -> Result<()> {
+    let server = stream.peer_cred()?.uid();
+    let me = unsafe { libc::geteuid() };
+    if may_serve_an_agent(server, me) {
+        Ok(())
+    } else {
+        Err(QsshError::Connection(format!(
+            "the socket {} is served by uid {}, which is neither you (uid {}) nor root: \
+             nothing is sent to it",
+            socket_path.display(),
+            server,
+            me
+        )))
+    }
+}
+
 /// Agent client for communicating with the agent
 pub struct AgentClient {
     socket_path: PathBuf,
@@ -688,8 +751,10 @@ impl AgentClient {
                 "QSSH_AUTH_SOCK is not set: is qssh-agent running?".into(),
             ));
         }
-        UnixStream::connect(&self.socket_path).await
-            .map_err(|e| QsshError::Connection(format!("Failed to connect to agent: {}", e)))
+        let stream = UnixStream::connect(&self.socket_path).await
+            .map_err(|e| QsshError::Connection(format!("Failed to connect to agent: {}", e)))?;
+        check_agent_peer(&stream, &self.socket_path)?;
+        Ok(stream)
     }
 
     /// Send a request and get response
