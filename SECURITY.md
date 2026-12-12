@@ -41,6 +41,7 @@ qssh has not had an external security audit.
 | 2026-12-11 | ≤ 0.7.1 | Lower severity: `qssh-keygen`, `qscp`, SFTP, web requests, `qssh-guard`, `qsshpass`, the audit log, dependency versions in the lock file (see the advisory). | 0.8.0 |
 | 2026-12-11 | 0.7.0 to 0.8.0 | `qscp`, copying to a server: the name of the copy in progress could be predicted, and another user who could write the destination directory could read the file as it arrived. Earlier releases were not checked for this. | 0.8.1 |
 | 2026-12-11 | ≤ 0.8.0 | `qssh-agent -s`: a name that another user's socket had taken first in a directory such as `/tmp` was given to the shell all the same. | 0.8.1 |
+| 2026-12-12 | 0.8.0 | `qssh-agent`: the socket was made with the account's file mask and restricted afterwards, and the agent served whoever was connected. With `-s`, a name in `/tmp` or in a directory that others may enter, and a file mask that lets others write, another user could reach the agent. Earlier releases were not checked for this. | 0.8.1 |
 
 Sessions established under the pre-0.4.2 default should be treated as having
 had no confidentiality against a passive attacker. Client authentication
