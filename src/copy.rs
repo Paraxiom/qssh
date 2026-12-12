@@ -213,10 +213,9 @@ pub async fn upload_stream(
 /// line. The shell makes the file or fails (`set -C`).
 ///
 /// In 0.8.0 the name ended in the shell's process number, which can be
-/// predicted, and `set -C` refuses a file that is already there but not a
-/// FIFO: another user of the server who could write the destination
-/// directory (`/tmp`) could make FIFOs under the coming names and read the
-/// file as it arrived.
+/// predicted, and `set -C` does not refuse everything that may already be
+/// under a name: another user of the server who could write the
+/// destination directory (`/tmp`) could read the file as it arrived.
 #[allow(clippy::too_many_arguments)]
 async fn upload_as(
     client: &QsshClient,

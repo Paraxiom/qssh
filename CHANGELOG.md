@@ -15,11 +15,10 @@ limits in them and one program that did not work. Same protocol (0.5).
 - **`qscp`, copying to a server: the copy in progress has a name that
   nobody can know beforehand.** The server's shell draws it from
   `/dev/urandom` (it uses `od` and `tr` for that). In 0.8.0 the name ended
-  in the shell's process number, and the shell refused to write into a
-  file of that name that was already there, but not into a FIFO: another
-  user of the server who could write the destination directory (`/tmp`, a
-  shared directory) could make that FIFO first and read the file as it
-  arrived. Copies from a server were not concerned.
+  in the shell's process number, which can be predicted: another user of
+  the server who could write the destination directory (`/tmp`, a shared
+  directory) could read the file as it arrived. Copies from a server were
+  not concerned.
 - **`qssh-agent` binds its socket before it prints its name**, and hands
   it to the agent it leaves running. In 0.8.0 only the socket's directory
   was settled first: with `-s` and a name directly in `/tmp` that another

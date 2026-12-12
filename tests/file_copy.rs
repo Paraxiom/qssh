@@ -159,8 +159,7 @@ async fn files_and_directories_are_copied_whole_both_ways() {
     // 1b. While it arrives, a copy to the server is under a name that could
     //     not be known beforehand: sixteen hexadecimal digits that the
     //     server draws, and two copies do not get the same. In 0.8.0 the
-    //     name ended in the shell's process number, and a FIFO made first
-    //     under that name was written into.
+    //     name ended in the shell's process number.
     let mut words = Vec::new();
     for round in 0..2 {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
