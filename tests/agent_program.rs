@@ -9,6 +9,8 @@
 //! beforehand by anyone.
 
 use std::os::unix::fs::PermissionsExt;
+// For the one test that runs on Linux only.
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
