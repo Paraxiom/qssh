@@ -56,7 +56,8 @@ whose sources were searched (0.4.4 to 0.7.0): see the advisory.
 
 From our reviews of 2026-10-14 and 2026-12-11. Each line was checked
 against the code of 0.8.0, unless it says otherwise; 0.8.1 changes only the
-agent, `qssh-add` and `qscp`.
+agent, `qssh-add` and `qscp`, and 0.8.2 only the crate behind the SPHINCS+
+signatures. They are not fixed in 0.8.2 either.
 
 **Server**
 

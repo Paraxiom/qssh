@@ -5,7 +5,7 @@
 **Tests**: 229 passing (154 unit + 75 integration), 0 ignored, 0 failed
 **Warnings**: 0 (enforced in CI)
 **Deployed**: production host, Docker container on the QSSH port
-**Crypto backend**: Pure Rust (fn-dsa 0.3 + slh-dsa 0.0.3) — zero C FFI
+**Crypto backend**: Pure Rust (fn-dsa 0.3 + slh-dsa 0.2) — zero C FFI
 
 ---
 

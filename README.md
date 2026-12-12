@@ -33,6 +33,10 @@ servers:** a shell session fed from a pipe (`echo command | qssh host`)
 could stay open after its input had ended. It is not a security defect.
 0.7.1 and 0.7.0 work with each other; upgrade the servers.
 
+**0.8.2 (same protocol) moves the SPHINCS+ signatures to `slh-dsa` 0.2.0.**
+It is not a security fix. Key files and signatures are the same as in
+0.8.1, and signing is faster. Details: [CHANGELOG.md](CHANGELOG.md).
+
 **0.8.1 (same protocol) corrects three things that 0.8.0 left:** `qssh-add`
 could not add a key that `qssh-keygen` wrote, so the agent held no key; a
 file copied to a server with `qscp` arrived under a name that could be
