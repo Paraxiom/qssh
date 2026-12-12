@@ -39,7 +39,7 @@ qssh has not had an external security audit.
 | 2026-12-11 | ≤ 0.7.1 | `qssh -P -J` sent the destination's password to every jump host. | 0.8.0 |
 | 2026-12-11 | ≤ 0.7.1 | `qssh-agent`: socket in a directory another user could own; a locked agent could be locked again by whoever reached its socket. | 0.8.0 |
 | 2026-12-11 | ≤ 0.7.1 | Lower severity: `qssh-keygen`, `qscp`, SFTP, web requests, `qssh-guard`, `qsshpass`, the audit log, dependency versions in the lock file (see the advisory). | 0.8.0 |
-| 2026-12-11 | 0.7.0 to 0.8.0 | `qscp`, copying to a server: the name of the copy in progress could be predicted, and a FIFO made first under that name was written into. Earlier releases were not checked for this. | 0.8.1 |
+| 2026-12-11 | 0.7.0 to 0.8.0 | `qscp`, copying to a server: the name of the copy in progress could be predicted, and another user who could write the destination directory could read the file as it arrived. Earlier releases were not checked for this. | 0.8.1 |
 | 2026-12-11 | ≤ 0.8.0 | `qssh-agent -s`: a name that another user's socket had taken first in a directory such as `/tmp` was given to the shell all the same. | 0.8.1 |
 
 Sessions established under the pre-0.4.2 default should be treated as having
