@@ -33,6 +33,12 @@ servers:** a shell session fed from a pipe (`echo command | qssh host`)
 could stay open after its input had ended. It is not a security defect.
 0.7.1 and 0.7.0 work with each other; upgrade the servers.
 
+**0.8.1 (same protocol) corrects three things that 0.8.0 left:** `qssh-add`
+could not add a key that `qssh-keygen` wrote, so the agent held no key; a
+file copied to a server with `qscp` arrived under a name that could be
+predicted; and `qssh-agent -s` could give the shell the name of a socket
+that was not the agent's. Details: [CHANGELOG.md](CHANGELOG.md).
+
 **0.8.0 (2026-12-11, same protocol) takes the C code out of what qssh is
 built from:** the two compression libraries and, on Linux, OpenSSL. Four
 things change for those who used them: an https address needs a build made
@@ -41,9 +47,7 @@ PKCS#12 file; SFTP listings give times in UTC; building needs Rust 1.87 or
 later (1.89 with `https`). It also corrects security defects that 0.7.1
 has too, on servers and on clients; one of the fixes refuses an
 `authorized_keys` file that others may write, or whose directory they may
-write: see the notice below. In 0.8.0 the agent cannot be given a key from
-a file: `qssh-add` cannot load what `qssh-keygen` writes (see
-[SECURITY.md](SECURITY.md)).
+write: see the notice below.
 Details: [CHANGELOG.md](CHANGELOG.md).
 
 ## Security notice (2026-12-11): upgrade to 0.8.0
