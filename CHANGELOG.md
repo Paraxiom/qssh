@@ -9,7 +9,8 @@ limits in them and one program that did not work. Same protocol (0.5).
   key "Failed to decode private key", so the agent held no key. The kind
   of key is now read from the public file, and the public file of `my.key`
   is looked for as `my.key.pub`, where `qssh-keygen` writes it, and no
-  longer as `my.pub`. Two files that do not go together are refused. What
+  longer as `my.pub`. Two files of different kinds are refused; that a
+  private key belongs to the public key beside it is not checked. What
   has not changed: no qssh login uses a key held by the agent. The agent
   signs for whoever asks on its socket, and is forwarded with `-A`.
 - **`qscp`, copying to a server: the copy in progress has a name that
@@ -32,6 +33,15 @@ limits in them and one program that did not work. Same protocol (0.5).
   account serves.** The process at the other end must be the user's own or
   root's (a qsshd that runs as root serves a forwarded agent as root). Root
   is refused like anyone else when another account serves the socket.
+
+- **The agent's socket is its owner's alone from the moment it is made,
+  and the agent serves only its own user and root.** The socket was made
+  with the account's file mask and restricted afterwards: with `-s` and a
+  name in `/tmp` or in a directory that others may enter, under a file mask
+  that lets others write (000), another user could connect in between, and
+  that connection was served once the agent started. The file mask is now
+  set for the call that makes the socket, and the agent closes a connection
+  that another account made.
 
 Library: three new public functions, `qssh::agent::bind_socket`,
 `qssh::agent::check_agent_peer` and `QsshAgent::serve`.

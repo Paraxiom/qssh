@@ -159,6 +159,12 @@ impl QsshAgent {
         // Accept connections
         loop {
             let (stream, _) = listener.accept().await?;
+            // Whoever connects must be the agent's own user, or root. The
+            // socket's mode says the same; this does not depend on it.
+            if let Err(e) = check_agent_client(&stream) {
+                log::warn!("{}", e);
+                continue;
+            }
             let keys = self.keys.clone();
             let lock_passphrase = self.lock_passphrase.clone();
 
@@ -681,7 +687,18 @@ pub fn bind_socket(socket_path: &Path) -> Result<std::os::unix::net::UnixListene
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let listener = std::os::unix::net::UnixListener::bind(socket_path).map_err(|e| {
+    // The socket is its owner's alone from the moment it is there: the
+    // file mask is set for the call that makes it, and put back. Made with
+    // the mask as it was and restricted afterwards, the socket could be
+    // connected to in between by whoever that mask let in (everyone, under
+    // a mask of 000, when the directory is `/tmp` or one that others may
+    // enter), and a connection made then is still there when the agent
+    // starts to serve. The mask belongs to the whole process: for the time
+    // of this call, a file made by another thread is private too.
+    let mask = unsafe { libc::umask(0o177) };
+    let bound = std::os::unix::net::UnixListener::bind(socket_path);
+    unsafe { libc::umask(mask) };
+    let listener = bound.map_err(|e| {
         QsshError::Config(format!("the agent's socket {} cannot be made: {}", socket_path.display(), e))
     })?;
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
@@ -693,6 +710,23 @@ pub fn bind_socket(socket_path: &Path) -> Result<std::os::unix::net::UnixListene
 /// a forwarded agent as root).
 fn may_serve_an_agent(server_uid: u32, my_uid: u32) -> bool {
     server_uid == my_uid || server_uid == 0
+}
+
+/// Refuses a connection to the agent that another account made: the agent
+/// lists its keys, signs with them and takes new ones for whoever is
+/// connected. The same rule as for the other direction: the user's own
+/// processes, and root's.
+fn check_agent_client(stream: &UnixStream) -> Result<()> {
+    let client = stream.peer_cred()?.uid();
+    let me = unsafe { libc::geteuid() };
+    if may_serve_an_agent(client, me) {
+        Ok(())
+    } else {
+        Err(QsshError::Connection(format!(
+            "a connection to the agent from uid {}, which is neither its user (uid {}) nor root: closed",
+            client, me
+        )))
+    }
 }
 
 /// Refuses an agent's socket that another account serves, before anything
