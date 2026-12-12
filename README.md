@@ -41,7 +41,9 @@ PKCS#12 file; SFTP listings give times in UTC; building needs Rust 1.87 or
 later (1.89 with `https`). It also corrects security defects that 0.7.1
 has too, on servers and on clients; one of the fixes refuses an
 `authorized_keys` file that others may write, or whose directory they may
-write: see the notice below.
+write: see the notice below. In 0.8.0 the agent cannot be given a key from
+a file: `qssh-add` cannot load what `qssh-keygen` writes (see
+[SECURITY.md](SECURITY.md)).
 Details: [CHANGELOG.md](CHANGELOG.md).
 
 ## Security notice (2026-12-11): upgrade to 0.8.0

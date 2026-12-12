@@ -100,9 +100,22 @@ against the code of 0.8.0, unless it says otherwise.
   seen: asked about as a first contact, or pinned anew under `accept-new`.
 - At the debug log level, more than lengths is written: by the server the
   text of commands, by the client whole messages it did not expect.
+- `qscp`, copying to a server: while it arrives the copy is its owner's
+  alone, but its name can be predicted (the advisory and the changelog of
+  0.8.0 first said otherwise). Until this is fixed, do not copy a private
+  file into a directory that other users of the server may write, such as
+  `/tmp`. Copies from a server are not concerned.
 
 **Agent**
 
+- `qssh-add` cannot load a private key file that `qssh-keygen` wrote: it
+  ends with "Unknown key type" for a Falcon key and "Failed to decode
+  private key" for a SPHINCS+ key. No other program puts a key into the
+  agent, so with the programs of 0.8.0 the agent holds no key. This is a
+  plain defect and not a security one; 0.7.1 has it too.
+- With `qssh-agent -s`, give a path in a directory of your own. A path
+  directly in a directory that every user may write, such as `/tmp`, is
+  accepted, and the agent does not check who made the socket's name first.
 - The lock passphrase is kept in memory as it was given and compared in
   the ordinary way; there is no limit on attempts.
 - A key added through the socket is not counted against the limit of 100
