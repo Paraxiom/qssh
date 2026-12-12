@@ -18,7 +18,8 @@ limits in them and one program that did not work. Same protocol (0.5).
   in the shell's process number, which can be predicted: another user of
   the server who could write the destination directory (`/tmp`, a shared
   directory) could read the file as it arrived. Copies from a server were
-  not concerned.
+  not concerned. The correction is in `qscp` itself: a copy sent by a 0.8.0
+  `qscp` keeps the old kind of name, whatever the server's version.
 - **`qssh-agent` binds its socket before it prints its name**, and hands
   it to the agent it leaves running. In 0.8.0 only the socket's directory
   was settled first: with `-s` and a name directly in `/tmp` that another
@@ -29,10 +30,27 @@ limits in them and one program that did not work. Same protocol (0.5).
   there). The process number printed is the agent's, once.
 - **`qssh-add` and agent forwarding send nothing to a socket that another
   account serves.** The process at the other end must be the user's own or
-  root's (a qsshd that runs as root serves a forwarded agent as root).
+  root's (a qsshd that runs as root serves a forwarded agent as root). Root
+  is refused like anyone else when another account serves the socket.
 
 Library: three new public functions, `qssh::agent::bind_socket`,
 `qssh::agent::check_agent_peer` and `QsshAgent::serve`.
+
+- Tested: the new tests fail on 0.8.0's code and pass here. With the
+  programs alone, a Falcon-512 key and a SPHINCS+ key go from `qssh-keygen`
+  through `qssh-add` to a signature by the agent that verifies. On Linux,
+  with two accounts: `qssh-add` refuses a socket that the other account
+  serves and has opened to everyone, where 0.8.0's `qssh-add` talks to it.
+  A file sent to a 0.8.1 server by the 0.8.1 `qscp`, then by the 0.8.0 one,
+  the directory watched meanwhile: sixteen hexadecimal digits in the first
+  name, a process number in the second.
+- 0.8.0 and 0.8.1 with each other, tried both ways on Linux with the two
+  tests that start the programs: commands, git and rsync through `qssh`,
+  and file copy through `qscp`, against the library's server inside the
+  tests. Not tried between the two versions: a keyboard session,
+  forwarding, `qsshd` itself.
+- Not shown by a run: agent forwarding refusing a socket that another
+  account serves (it is the check `qssh-add` makes, which is shown).
 
 ## 0.8.0 (2026-12-11): no C in what qssh is built from, and security fixes
 
