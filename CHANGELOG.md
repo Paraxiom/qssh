@@ -4,8 +4,9 @@
 qssh takes ML-KEM from `paraxiom-pqc` 0.3.3 instead of 0.2.1. The 0.2 line is no
 longer supported by its authors. Same protocol (0.5), same key files.
 
-qssh uses only the library's ML-KEM, which is the same code in both versions:
-the corrections of 0.3.3 are in parts qssh does not use. This release keeps
+qssh uses only the library's ML-KEM. The functions it calls are unchanged in
+0.3.3 (which adds one), and the corrections of 0.3.3 are in parts qssh does
+not use. This release keeps
 qssh on a supported version; it fixes nothing in qssh.
 
 ## 0.8.2 (2026-12-12): `slh-dsa` 0.2.0
