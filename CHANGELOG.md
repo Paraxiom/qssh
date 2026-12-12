@@ -1,5 +1,5 @@
 # Changelog
-## 0.8.1 (unreleased): three things that 0.8.0 left
+## 0.8.1 (2026-12-12): three things that 0.8.0 left
 
 A review of 0.8.0's own fixes, which ended after 0.8.0 was out, found two
 limits in them and one program that did not work. Same protocol (0.5).
