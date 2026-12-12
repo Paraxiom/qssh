@@ -207,9 +207,16 @@ pub async fn upload_stream(
 /// Until 0.8.0 it got the account's defaults whatever the file's were: a
 /// file that was its owner's alone arrived readable by everyone.
 ///
-/// While it arrives the copy is its owner's alone, under a name that is not
-/// reused: the shell refuses to write into a file or a link that is already
-/// there (`set -C`).
+/// While it arrives the copy is its owner's alone, under a name that nobody
+/// can know before the file is there: sixteen hexadecimal digits that the
+/// server's shell draws from `/dev/urandom`, and that appear in no command
+/// line. The shell makes the file or fails (`set -C`).
+///
+/// In 0.8.0 the name ended in the shell's process number, which can be
+/// predicted, and `set -C` refuses a file that is already there but not a
+/// FIFO: another user of the server who could write the destination
+/// directory (`/tmp`) could make FIFOs under the coming names and read the
+/// file as it arrived.
 #[allow(clippy::too_many_arguments)]
 async fn upload_as(
     client: &QsshClient,
@@ -238,7 +245,10 @@ async fn upload_as(
     // The count is the proof that the whole file arrived: a connection cut
     // in the middle ends `cat` like the end of the file does.
     let script = format!(
-        "d={dest}\nif [ -d \"$d\" ]; then d=\"$d\"/{name}; fi\nt=\"$d.qscp-part.$$\"\n\
+        "d={dest}\nif [ -d \"$d\" ]; then d=\"$d\"/{name}; fi\n\
+         r=$(od -A n -N 8 -t x1 /dev/urandom | tr -dc 0-9a-f)\n\
+         if [ \"${{#r}}\" -ne 16 ]; then echo \"no random name for the copy in progress\" >&2; exit 1; fi\n\
+         t=\"$d.qscp-part.$r\"\n\
          made=\ntrap 'if [ -n \"$made\" ]; then rm -f \"$t\"; fi' EXIT\n\
          m=$(umask) || exit 1\numask 077\nset -C\n\
          {{ made=1; cat; }} > \"$t\" || exit 1\n\

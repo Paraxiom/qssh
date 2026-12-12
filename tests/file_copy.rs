@@ -156,6 +156,51 @@ async fn files_and_directories_are_copied_whole_both_ways() {
     assert!(std::fs::read(here.join("big-back.bin")).unwrap() == big, "the copy that came back differs");
     assert!(leftovers(home.path()).is_empty(), "{:?}", leftovers(home.path()));
 
+    // 1b. While it arrives, a copy to the server is under a name that could
+    //     not be known beforehand: sixteen hexadecimal digits that the
+    //     server draws, and two copies do not get the same. In 0.8.0 the
+    //     name ended in the shell's process number, and a FIFO made first
+    //     under that name was written into.
+    let mut words = Vec::new();
+    for round in 0..2 {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = {
+            let (stop, there) = (stop.clone(), there.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let found = std::fs::read_dir(&there).ok().and_then(|entries| {
+                        entries
+                            .flatten()
+                            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                            .find(|name| name.starts_with("in-progress.bin.qscp-part."))
+                    });
+                    if found.is_some() {
+                        return found;
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                None
+            })
+        };
+        copy::upload_file(&client, &here.join("big.bin"), &format!("{there_text}/in-progress.bin"), false)
+            .await
+            .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let name = watcher
+            .join()
+            .unwrap()
+            .unwrap_or_else(|| panic!("the copy in progress was not seen (round {round})"));
+        let word = name.rsplit('.').next().unwrap().to_string();
+        assert!(
+            word.len() == 16 && word.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "the copy in progress has a name that can be predicted: {name}"
+        );
+        words.push(word);
+    }
+    assert_ne!(words[0], words[1], "two copies arrived under the same name");
+    assert!(std::fs::read(there.join("in-progress.bin")).unwrap() == big);
+    assert!(leftovers(home.path()).is_empty(), "{:?}", leftovers(home.path()));
+
     // 2. Into a directory, the name is kept, whatever it holds: spaces, a
     //    quote, and text a shell would run if the name were not quoted.
     let trap = me.home.join(format!("qscp-test-must-not-exist-{}", std::process::id()));
