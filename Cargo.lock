@@ -2020,9 +2020,9 @@ dependencies = [
 
 [[package]]
 name = "paraxiom-pqc"
-version = "0.2.1"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd53a1cb5cc769261b0d1a9295bb87763ea0a9e88b317d208a613664859c5c74"
+checksum = "6cdc78a4ba2d2037aaccb50a420bd06a0d88a5239045e36435c486618959c285"
 dependencies = [
  "getrandom 0.3.4",
  "ml-kem",
@@ -2320,7 +2320,7 @@ dependencies = [
 
 [[package]]
 name = "qssh"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
