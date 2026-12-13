@@ -1,4 +1,21 @@
 # Changelog
+## Unreleased (0.8.5): a command does not outlive its client
+
+Same protocol (0.5), same key files.
+
+- `qsshd`: a command (`qssh host command`, or the shell without a terminal) whose
+  client went away kept running if it neither read nor wrote, waiting on something
+  else, and the server's part of that connection with it. Found by using qssh as
+  git's way to our own Forgejo: `ProxyCommand qssh host nc 127.0.0.1 2222` left
+  `nc` running on the server after five of six sessions, for as long as forty
+  minutes until it was ended by hand. Now each command runs in its own process
+  group; when its connection ends the command is given five seconds to end by
+  itself (its input has ended and its output is cut off, which ends most
+  commands), then its process group gets SIGHUP, as a terminal's hangup would
+  send, and SIGKILL two seconds later. A test starts a command that waits with a
+  child of its own, leaves, and checks that both are gone; it fails on 0.8.4.
+  A command that ends by itself once its output is cut off still does so, with
+  its own exit (the test of 0.7.0 for that case passes unchanged).
 ## 0.8.4 (2026-12-13): `paraxiom-pqc` 0.3.4, `x25519-dalek` 3
 
 Same protocol (0.5), same key files. Nothing changes in a default build except

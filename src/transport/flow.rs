@@ -213,6 +213,20 @@ impl Flow {
         self.wake();
     }
 
+    /// Wait until the connection is over (returns at once if it is).
+    pub async fn ended(&self) {
+        let mut moved = self.moved.subscribe();
+        loop {
+            // Anything that changes after this look moves `moved`.
+            if self.state().over {
+                return;
+            }
+            if moved.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// The other side gave room back.
     pub fn given(&self, id: u32, bytes: u32) {
         let mut state = self.state();

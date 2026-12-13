@@ -527,4 +527,52 @@ async fn a_reader_that_stops_reading_stops_its_own_sender_and_nothing_else() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(ended, "a command whose client left while its output was stuck is still there, waiting");
+
+    // 10. A client that leaves while a command of its own neither reads its
+    //     input nor writes anything, waiting on something else (as `nc`
+    //     behind a ProxyCommand waits for the far side): the command is
+    //     ended with the connection, and so is what it started. Until 0.8.4
+    //     it stayed, and the server's part of the connection with it.
+    let mut client = login(port, &me.name, &known_hosts).await;
+    let pid_file = home.path().join("silent-command-pids");
+    let command = format!("sleep 300 & echo \"$$ $!\" > '{}'; wait", pid_file.display());
+    {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let silent = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.exec_stream(&command, None, &mut out, &mut err),
+        )
+        .await;
+        assert!(silent.is_err(), "the silent command ended by itself");
+    }
+    let pids: Vec<String> = std::fs::read_to_string(&pid_file)
+        .expect("the silent command did not write its process numbers")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(pids.len(), 2, "expected the shell's and its child's process numbers");
+    let alive = |pid: &str| {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    assert!(pids.iter().all(|p| alive(p)), "the silent command was not running");
+    let _ = client.disconnect().await;
+    let mut gone = false;
+    for _ in 0..100 {
+        if pids.iter().all(|p| !alive(p)) {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let left: Vec<&String> = pids.iter().filter(|p| alive(p)).collect();
+    // Do not leave them behind on the machine that runs the tests.
+    for p in &left {
+        let _ = std::process::Command::new("kill").args(["-9", p.as_str()]).status();
+    }
+    assert!(gone, "a silent command whose client left is still running: {left:?}");
 }

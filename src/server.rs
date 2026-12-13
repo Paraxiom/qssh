@@ -1594,6 +1594,10 @@ async fn handle_exec_request(
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true);
+            // Its own process group, so that what the command starts can be
+            // ended with it when the client leaves.
+            #[cfg(unix)]
+            cmd.process_group(0);
             match account.prepare_command(&mut cmd) {
                 Ok(_) => {
                     if let Some(asked) = &asked {
@@ -1659,7 +1663,16 @@ async fn handle_exec_request(
         .take()
         .map(|r| tokio::spawn(pump_exec_output(r, ExecOutput::Error, transport.clone(), channel_id)));
 
-    let status = child.wait().await;
+    // The command ends by itself, or the connection ends first. A command
+    // that neither reads nor writes (as `nc` waiting for the far side) would
+    // otherwise run for ever after its client left, and this task with it.
+    let status = tokio::select! {
+        status = child.wait() => status,
+        () = transport.flow().ended() => {
+            log::info!("The client of {} left before its command ended: the command ends now, or is ended", username);
+            end_command_group(&mut child).await
+        }
+    };
     stdin_task.abort();
     let mut client_reachable = true;
     for task in [out_task, err_task].into_iter().flatten() {
@@ -1685,6 +1698,46 @@ async fn handle_exec_request(
     Ok(())
 }
 
+
+/// How long a command whose client has left is given to end by itself
+/// (its input has ended and its output is cut off, which ends most
+/// commands) before it is ended.
+const LEFT_BEHIND_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// End a command whose client has left, and what it started: first the
+/// command is given [`LEFT_BEHIND_GRACE`] to end by itself; then SIGHUP to
+/// its process group, as a terminal's hangup would, and SIGKILL to what is
+/// left two seconds later. Returns the command's status.
+async fn end_command_group(child: &mut tokio::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    if let Ok(status) = tokio::time::timeout(LEFT_BEHIND_GRACE, child.wait()).await {
+        return status;
+    }
+    #[cfg(unix)]
+    let group = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
+    #[cfg(unix)]
+    if let Some(group) = group {
+        // The group was made with the command (`process_group(0)`): its
+        // number is the command's own.
+        unsafe {
+            libc::killpg(group, libc::SIGHUP);
+        }
+    }
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+        Ok(status) => status,
+        Err(_) => {
+            let _ = child.start_kill();
+            child.wait().await
+        }
+    };
+    #[cfg(unix)]
+    if let Some(group) = group {
+        // Whatever of the group outlived the command itself.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+    status
+}
 
 /// Carry one connection to a forwarded agent's socket to the client's
 /// agent: open a channel, wait for the client to accept it, then bridge.
