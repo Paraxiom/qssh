@@ -1,5 +1,5 @@
 # Changelog
-## 0.8.4 (unreleased): `paraxiom-pqc` 0.3.4, `x25519-dalek` 3
+## 0.8.4 (2026-12-13): `paraxiom-pqc` 0.3.4, `x25519-dalek` 3
 
 Same protocol (0.5), same key files. Nothing changes in a default build except
 the library's version.
