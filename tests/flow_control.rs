@@ -551,12 +551,19 @@ async fn a_reader_that_stops_reading_stops_its_own_sender_and_nothing_else() {
         .map(str::to_string)
         .collect();
     assert_eq!(pids.len(), 2, "expected the shell's and its child's process numbers");
+    // Running: listed by `ps` and not a zombie. A process that has ended but
+    // whose parent ended before it waits for whoever adopts it to collect
+    // it; in a container without an init process nobody does, and `kill -0`
+    // would still find it.
     let alive = |pid: &str| {
-        std::process::Command::new("kill")
-            .args(["-0", pid])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .map(|o| {
+                let stat = String::from_utf8_lossy(&o.stdout);
+                let stat = stat.trim();
+                !stat.is_empty() && !stat.starts_with('Z')
+            })
             .unwrap_or(false)
     };
     assert!(pids.iter().all(|p| alive(p)), "the silent command was not running");
