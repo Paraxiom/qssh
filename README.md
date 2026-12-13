@@ -40,6 +40,9 @@ It is not a security fix. Key files and signatures are the same as in
 **0.8.3 (same protocol) takes ML-KEM from `paraxiom-pqc` 0.3.3**, the
 library's supported line. It fixes nothing in qssh; key files are unchanged.
 
+**0.8.4 (same protocol) takes `paraxiom-pqc` 0.3.4**, and makes the optional
+`hybrid-kex` feature build again. Nothing changes in a default build.
+
 **0.8.1 (same protocol) corrects three things that 0.8.0 left:** `qssh-add`
 could not add a key that `qssh-keygen` wrote, so the agent held no key; a
 file copied to a server with `qscp` arrived under a name that could be

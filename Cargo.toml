@@ -1,6 +1,6 @@
 [package]
 name = "qssh"
-version = "0.8.3"
+version = "0.8.4"
 edition = "2021"
 rust-version = "1.87"
 authors = ["Paraxiom"]
@@ -43,11 +43,11 @@ signature = "3"
 # ML-KEM (FIPS 203) - replaces vulnerable Kyber
 # ML-KEM through paraxiom-pqc, which pins ml-kem 0.3.3 (the fix of the
 # secret-dependent table lookup in CBD sampling that 0.2.x and 0.3.0-rc.0 have).
-paraxiom-pqc = { version = "0.3.3", default-features = false }
+paraxiom-pqc = { version = "0.3.4", default-features = false }
 kem = "0.3.0-pre.0"
 
 # Classical crypto for hybrid mode (optional)
-x25519-dalek = { version = "2.0", features = [
+x25519-dalek = { version = "3.0", features = [
     "static_secrets",
 ], optional = true }
 

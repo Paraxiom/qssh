@@ -1,4 +1,22 @@
 # Changelog
+## 0.8.4 (unreleased): `paraxiom-pqc` 0.3.4, `x25519-dalek` 3
+
+Same protocol (0.5), same key files. Nothing changes in a default build except
+the library's version.
+
+- `paraxiom-pqc` 0.3.3 to 0.3.4. The correction of 0.3.4 is in ML-DSA, which qssh
+  does not use (it takes the library's ML-KEM only).
+- The optional `hybrid-kex` feature (X25519 with ML-KEM-768, off by default) did
+  not compile since at least 0.8.1: the ML-KEM key pair inside the hybrid key pair
+  no longer offered `Zeroize`. That key clears itself when dropped; the hybrid
+  key pair now skips it when it clears its own fields. The feature builds again
+  and its tests pass, with a new one: the X25519 test vector of RFC 7748,
+  section 6.1.
+- That feature moves from `x25519-dalek` 2 to 3, so from `curve25519-dalek`
+  4.1.3 to 5.1.0. RUSTSEC-2026-0620 concerns 4.1.3 built with a nightly compiler
+  on a processor with AVX-512, and not X25519. `cargo audit` still lists 4.1.3,
+  which the optional `libp2p-transport` feature brings through `libp2p`.
+
 ## 0.8.3 (2026-12-12): `paraxiom-pqc` 0.3.3
 
 qssh takes ML-KEM from `paraxiom-pqc` 0.3.3 instead of 0.2.1. The 0.2 line is no

@@ -36,6 +36,9 @@ jobs:
       - name: Test
         run: cargo test --verbose --no-fail-fast
 
+      - name: Test the optional hybrid-kex feature (X25519 with ML-KEM-768)
+        run: cargo test --verbose --features hybrid-kex --lib crypto::hybrid
+
   clippy:
     runs-on: ubuntu-latest
     steps:

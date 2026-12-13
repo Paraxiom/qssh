@@ -57,8 +57,8 @@ whose sources were searched (0.4.4 to 0.7.0): see the advisory.
 From our reviews of 2026-10-14 and 2026-12-11. Each line was checked
 against the code of 0.8.0, unless it says otherwise; 0.8.1 changes only the
 agent, `qssh-add` and `qscp`, 0.8.2 only the crate behind the SPHINCS+
-signatures, and 0.8.3 only the version of `paraxiom-pqc`. They are not fixed
-in 0.8.3 either.
+signatures, 0.8.3 only the version of `paraxiom-pqc`, and 0.8.4 that version and the
+optional `hybrid-kex` feature. They are not fixed in 0.8.4 either.
 
 **Server**
 
