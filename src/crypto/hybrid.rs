@@ -16,7 +16,7 @@
 //! 5. Both parties combine X25519 shared secret + ML-KEM shared secret
 
 use crate::{QsshError, Result};
-use crate::crypto::mlkem::{MlKem768KeyPair, mlkem768_encapsulate, mlkem768};
+use crate::crypto::mlkem::{MlKem768KeyPair, mlkem768_encapsulate};
 use x25519_dalek::{PublicKey, StaticSecret};
 use rand::RngCore;
 use sha3::{Sha3_256, Digest};
@@ -35,7 +35,8 @@ pub struct HybridKeyPair {
     /// X25519 public key
     #[zeroize(skip)]
     x25519_public: [u8; X25519_PUBLIC_KEY_SIZE],
-    /// ML-KEM-768 keypair
+    /// ML-KEM-768 keypair; its decapsulation key clears itself on drop (paraxiom-pqc 0.3)
+    #[zeroize(skip)]
     mlkem: MlKem768KeyPair,
 }
 
@@ -220,11 +221,33 @@ mod tests {
         assert_eq!(client_shared.len(), 32);
     }
 
+    /// RFC 7748, section 6.1: the X25519 Diffie-Hellman test vector, through x25519-dalek
+    /// as this module calls it (StaticSecret from 32 bytes).
+    #[test]
+    fn test_x25519_rfc7748_vector() {
+        fn h(s: &str) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+            }
+            out
+        }
+        let alice = StaticSecret::from(h("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"));
+        let bob = StaticSecret::from(h("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"));
+        let alice_public = PublicKey::from(&alice);
+        let bob_public = PublicKey::from(&bob);
+        assert_eq!(alice_public.as_bytes(), &h("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"));
+        assert_eq!(bob_public.as_bytes(), &h("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"));
+        let shared = h("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+        assert_eq!(alice.diffie_hellman(&bob_public).as_bytes(), &shared);
+        assert_eq!(bob.diffie_hellman(&alice_public).as_bytes(), &shared);
+    }
+
     #[test]
     fn test_hybrid_key_sizes() {
         let keypair = HybridKeyPair::generate().unwrap();
         assert_eq!(keypair.x25519_public_key().len(), X25519_PUBLIC_KEY_SIZE);
-        assert_eq!(keypair.mlkem_encapsulation_key().len(), mlkem768::EK_SIZE);
+        assert_eq!(keypair.mlkem_encapsulation_key().len(), crate::crypto::mlkem::mlkem768::EK_SIZE);
     }
 
     #[test]
