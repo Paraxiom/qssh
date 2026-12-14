@@ -42,6 +42,7 @@ qssh has not had an external security audit.
 | 2026-12-11 | 0.7.0 to 0.8.0 | `qscp`, copying to a server: the name of the copy in progress could be predicted, and another user who could write the destination directory could read the file as it arrived. Earlier releases were not checked for this. | 0.8.1 |
 | 2026-12-11 | ≤ 0.8.0 | `qssh-agent -s`: a name that another user's socket had taken first in a directory such as `/tmp` was given to the shell all the same. | 0.8.1 |
 | 2026-12-12 | 0.8.0 | `qssh-agent`: the socket was made with the account's file mask and restricted afterwards, and the agent served whoever was connected. With `-s`, a name in `/tmp` or in a directory that others may enter, and a file mask that lets others write, another user could reach the agent. Earlier releases were not checked for this. | 0.8.1 |
+| 2026-12-13 | ≤ 0.8.4 | `qsshd`: a command whose client had gone away kept running if it neither read nor wrote (such as `nc` behind a `ProxyCommand`), and the server's part of that connection with it, until ended by hand. Found by using qssh for our own git traffic. | 0.8.5 |
 
 Sessions established under the pre-0.4.2 default should be treated as having
 had no confidentiality against a passive attacker. Client authentication
@@ -57,8 +58,9 @@ whose sources were searched (0.4.4 to 0.7.0): see the advisory.
 From our reviews of 2026-10-14 and 2026-12-11. Each line was checked
 against the code of 0.8.0, unless it says otherwise; 0.8.1 changes only the
 agent, `qssh-add` and `qscp`, 0.8.2 only the crate behind the SPHINCS+
-signatures, 0.8.3 only the version of `paraxiom-pqc`, and 0.8.4 that version and the
-optional `hybrid-kex` feature. They are not fixed in 0.8.4 either.
+signatures, 0.8.3 only the version of `paraxiom-pqc`, 0.8.4 that version and the
+optional `hybrid-kex` feature, and 0.8.5 ends a command whose client left. They are
+not fixed in 0.8.5 either.
 
 **Server**
 
