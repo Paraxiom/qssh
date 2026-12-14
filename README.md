@@ -43,6 +43,11 @@ library's supported line. It fixes nothing in qssh; key files are unchanged.
 **0.8.4 (same protocol) takes `paraxiom-pqc` 0.3.4**, and makes the optional
 `hybrid-kex` feature build again. Nothing changes in a default build.
 
+**0.8.5 (same protocol): a command does not outlive its client.** A command
+that neither read nor wrote (`nc` behind git's `ProxyCommand`) kept running on
+the server after its client went away; `qsshd` now ends it with its process
+group. Key files are unchanged.
+
 **0.8.1 (same protocol) corrects three things that 0.8.0 left:** `qssh-add`
 could not add a key that `qssh-keygen` wrote, so the agent held no key; a
 file copied to a server with `qscp` arrived under a name that could be

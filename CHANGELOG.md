@@ -1,5 +1,5 @@
 # Changelog
-## Unreleased (0.8.5): a command does not outlive its client
+## 0.8.5 (2026-12-13): a command does not outlive its client
 
 Same protocol (0.5), same key files.
 
